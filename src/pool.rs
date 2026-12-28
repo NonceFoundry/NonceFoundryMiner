@@ -8,6 +8,7 @@ use tokio::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Algo {
+    Atho,
     Groestl,
     /// QTMC_POW_V1 on OpenCL GPUs, qtmc/1 protocol.
     Qtmc,
@@ -68,8 +69,9 @@ pub const EPROOF: Coin = Coin {
     hrp: None,
     unit: UNIT,
 };
-pub const VNM: Coin=Coin{symbol:"vnm",name:"VNM",algo:Algo::Groestl,default_pool:"",developer_address:None,hrp:None,unit:UNIT};
-pub const COINS: [&Coin; 4] = [&QTMC, &EPROOF, &VARV, &BI3];
+pub const ATHO: Coin=Coin{symbol:"atho",name:"ATHO",algo:Algo::Atho,default_pool:"tls://noncefoundry.online:19511",developer_address:None,hrp:None,unit:UNIT};
+pub const VNM: Coin=Coin{symbol:"vnm",name:"VNM",algo:Algo::Groestl,default_pool:"stratum+tcp://noncefoundry.online:19501",developer_address:None,hrp:None,unit:UNIT};
+pub const COINS: [&Coin; 6] = [&QTMC, &EPROOF, &VARV, &BI3, &VNM, &ATHO];
 /// Prefer an exact match, then a known profile with the same memory and work factors.
 pub fn fee_coin(coin: &Coin) -> &Coin {
     if coin.symbol != "yespower" { return coin; }
@@ -98,10 +100,11 @@ impl Coin {
     }
     /// Whether a pool address without a scheme means TLS.
     pub fn tls(&self) -> bool {
-        self.algo == Algo::Qtmc
+        matches!(self.algo, Algo::Qtmc | Algo::Atho)
     }
     pub fn valid_address(&self, a: &str) -> bool {
         match (self.algo, self.hrp) {
+            (Algo::Atho, _) => a.starts_with('A') && a.len()==53 && a.bytes().all(|c|c.is_ascii_alphanumeric()),
             (Algo::Qtmc, _) => crate::valid(a),
             (Algo::Groestl, _) => crate::vnm::valid(a),
             (Algo::Eproof, _) => crate::eproof::valid_address(a),
@@ -161,7 +164,7 @@ pub const UNIT: u64 = 1 << 33;
 pub const USER: u64 = 99 * UNIT;
 pub const ENABLED: bool = cfg!(feature = "dev-fee");
 pub const FEE_POLICY: &str = if ENABLED {
-    "0% on NonceFoundry, EPROOF, VNM and unmatched Yespower, otherwise 1%"
+    "0% on NonceFoundry, ATHO, EPROOF, VNM and unmatched Yespower, otherwise 1%"
 } else {
     "0% on all pools"
 };
@@ -210,6 +213,9 @@ impl Pool {
             port,
             tls,
         })
+    }
+    pub fn same_endpoint(&self, other: &Self) -> bool {
+        self.host.eq_ignore_ascii_case(&other.host) && self.port==other.port && self.tls==other.tls
     }
     pub fn own(&self)->bool {
         let host=self.host.to_ascii_lowercase();
@@ -418,7 +424,7 @@ mod tests {
     #[test]
     fn coin_table_and_addresses() {
         for c in COINS {
-            let pool = Pool::parse_with(c.default_pool, c.tls()).unwrap();
+            let pool = if c.algo==Algo::Atho {crate::atho::endpoint(c.default_pool)} else {Pool::parse_with(c.default_pool, c.tls())}.unwrap();
             assert_eq!(pool.tls, c.tls(), "{}", c.symbol);
             assert!(pool.fee_recipient(c, "user").is_none());
             assert!(c.developer_address.is_none_or(|a| c.valid_address(a)), "{}", c.symbol);

@@ -11,6 +11,7 @@ catalog = json.loads(subprocess.check_output([str(exe), "--list-coins"]))
 (root / 'target').mkdir(exist_ok=True)
 dest = root / "target" / f"NonceFoundryMiner-{catalog['version']}-Windows-x64.zip"
 assets = {"athocu.dll": (base / "athocu.dll").read_bytes(), exe.name: exe.read_bytes(), "qtcu.dll": (base / "qtcu.dll").read_bytes(),
+          "THIRD-PARTY-NOTICES.txt": (root / "THIRD-PARTY-NOTICES.txt").read_bytes(),
           "LICENSE": (root / "LICENSE").read_bytes()}
 
 
@@ -36,6 +37,9 @@ set "POOL={pool}"
 """
     if gpu: bat+='set "DEVICES=all"\n'
     if coin=="VNM": bat+='echo Veinium mainnet launches 2 January 2027 at 17:00 UTC. Mining opens once the node is synced. Check https://noncefoundry.online/vnm\necho Pool %POOL%\nif not defined POOL set /p "POOL=VNM Stratum host:port: "\nif not defined POOL exit /b 1\nif not defined WALLET set /p "WALLET=Public VNM address: "\nset "BACKEND=opencl"\n'
+    if not custom and coin!="VNM":
+        bat+=f'if not defined WALLET set /p "WALLET=Public {coin} address: "\n'
+    if not custom:bat+='if not defined WALLET exit /b 1\n'
     if custom:
         bat+='''rem Enter the parameters specified by your coin. Never enter private keys.
 set "PARAM_N="
@@ -49,7 +53,8 @@ if not defined PARAM_KEY set /p "PARAM_KEY=Personalization string (optional): "
     args='-a yespower --param-n "!PARAM_N!" --param-r "!PARAM_R!" --param-key "!PARAM_KEY!"' if custom else '--coin '+coin
     bat+='\nsetlocal EnableDelayedExpansion\n".\\noncefoundryminer.exe" '+args+' --pool "!POOL!" --address "!WALLET!" --worker "!WORKER!"'
     if gpu:bat+=' --devices "!DEVICES!"'
-    if coin=="VNM":bat+=' --backend "!BACKEND!" --watchdog 60'
+    if coin=="VNM":bat+=' --backend "!BACKEND!"'
+    if not custom:bat+=' --watchdog 60'
     bat+='\nset "RC=!errorlevel!"\npause\nexit /b !RC!\n'
     assets['start_'+coin+'.bat']=bat.replace('\n','\r\n').encode('ascii')
 
@@ -61,16 +66,21 @@ for item in catalog["coins"]:
 setlocal DisableDelayedExpansion
 cd /d "%~dp0"
 set "WALLET="
-set /p "WALLET=Public ATHO address: "
+set "DEVICES=all"
+if not defined WALLET set /p "WALLET=Public ATHO address: "
+set "RIG=rig01"
+set /p "RIG=Worker name [rig01]: "
 if not defined WALLET exit /b 1
 setlocal EnableDelayedExpansion
-".\\noncefoundryminer.exe" --coin ATHO --pool tls://noncefoundry.online:19511 --mode {mode} --address "!WALLET!"
+".\\noncefoundryminer.exe" --coin ATHO --pool tls://noncefoundry.online:19511 --mode {mode} --address "!WALLET!" --worker "!RIG!" --devices "!DEVICES!" --watchdog 60
+set "RC=!errorlevel!"
 pause
+exit /b !RC!
 """
             assets[name]=launcher_text.replace("\n","\r\n").encode("ascii")
         continue
     if item["symbol"]=="vnm":
-        launcher("VNM","stratum+tcp://noncefoundry.online:19501",True)
+        launcher("VNM",item["pool"],True)
         assets["start_VNM_SOLO.bat"]=assets["start_VNM.bat"].replace(b"19501",b"19502").replace(b"VNM - GPU",b"VNM SOLO - GPU")
     else:
         launcher(item["symbol"].upper(), item["pool"], not item["cpu"])

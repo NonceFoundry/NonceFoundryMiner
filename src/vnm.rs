@@ -152,6 +152,33 @@ fn next_job(input: &mut Input) -> Result<(Vec<u8>, Value)> {
     Ok((target, msg))
 }
 
+fn select_account(stats: &mut crate::Stats, pool: &Pool) {
+    stats.account.select(
+        pool.own() && std::env::var("NFM_POOL_STATS").as_deref() == Ok("1"),
+        match pool.port {
+            19501 => "pplns",
+            19502 => "solo",
+            _ => "all",
+        },
+    );
+}
+pub(crate) fn pools(args: &[String]) -> Result<Vec<Pool>> {
+    let primary = args
+        .windows(2)
+        .find(|p| matches!(p[0].as_str(), "--pool" | "-o"))
+        .map(|p| p[1].as_str())
+        .unwrap_or(crate::pool::VNM.default_pool);
+    let mut pools = vec![endpoint(primary)?];
+    for pair in args.windows(2).filter(|p| p[0] == "--backup-pool") {
+        let next = endpoint(&pair[1])?;
+        ensure!(
+            !pools.iter().any(|p| p.same_endpoint(&next)),
+            "Duplicate pool"
+        );
+        pools.push(next);
+    }
+    Ok(pools)
+}
 pub fn run(args: &[String]) -> Result<()> {
     let get = |key: &str| args.windows(2).find(|a| a[0] == key).map(|p| p[1].as_str());
     if args.iter().any(|a| a == "--preview") {
@@ -162,7 +189,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let interval = get("--print-time")
         .unwrap_or("10")
         .parse::<u64>()?
-        .clamp(1, 600);
+        .clamp(1, 3600);
     let batch = get("--batch").unwrap_or("65536").parse::<usize>()?;
     ensure!(
         matches!(batch, 65536 | 131072 | 262144),
@@ -170,22 +197,13 @@ pub fn run(args: &[String]) -> Result<()> {
     );
     let intensity = get("--intensity").unwrap_or("100");
     if intensity == "auto" {
-        crate::control::automatic(true, 85);
+        crate::control::automatic(true, get("--temp-stop").unwrap_or("85").parse()?);
     } else {
         crate::control::set_intensity(crate::control::intensity(intensity, 1)?[0]);
     }
     let kind = get("--backend").unwrap_or("opencl");
     let bench = args.iter().any(|a| a == "--test" || a == "--bench");
-    let endpoint = if bench {
-        None
-    } else {
-        let ep = endpoint(
-            get("--pool")
-                .or_else(|| get("-o"))
-                .context("VNM requires --pool HOST:PORT")?,
-        )?;
-        Some(ep)
-    };
+    let pools = pools(args)?;
     let user = get("--address").unwrap_or("");
     let id = get("--device")
         .or_else(|| get("--devices"))
@@ -217,22 +235,21 @@ pub fn run(args: &[String]) -> Result<()> {
     )?;
     board.thresholds(&[(id, limits[0])].into_iter().collect());
     board.monitor();
-    let check = || -> Result<()> {
-        ensure!(
-            board.pause(id).is_none(),
-            "GPU paused or temperature limit reached"
-        );
-        Ok(())
-    };
     device.verify()?;
 
     if bench {
         let start = std::time::Instant::now();
         let mut n = 0u64;
         let mut last = start;
-        let duration = get("--bench").unwrap_or("3").parse::<u64>()?.clamp(1, 600);
+        let duration = get("--bench").unwrap_or("3").parse::<u64>()?;
         while start.elapsed().as_secs() < duration {
-            check()?;
+            if let Some(state) = board.pause(id) {
+                crate::control::report(
+                    json!({"idx":id,"kind":"GPU","coin":"VNM","state":state,"hps":0}),
+                );
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
             let b = std::time::Instant::now();
             device.find(&[0; 80], n as u32, &[0; 32], batch)?;
             let cost = b.elapsed();
@@ -246,12 +263,11 @@ pub fn run(args: &[String]) -> Result<()> {
             crate::control::throttle(cost);
         }
         println!(
-            "{kind} {:.3} MH/s",
+            "Total benchmark {:.3} MH/s",
             n as f64 / start.elapsed().as_secs_f64() / 1e6
         );
         return Ok(());
     }
-    let endpoint = endpoint.unwrap();
     ensure!(
         (33..=35).contains(&user.len()) && user.bytes().all(|c| c.is_ascii_alphanumeric()),
         "VNM address required"
@@ -262,10 +278,6 @@ pub fn run(args: &[String]) -> Result<()> {
         .unwrap_or(usize::MAX - 3);
     ensure!(count > 0, "positive share count");
     ensure!(valid(user), "invalid VNM address checksum");
-    let mut pools = vec![endpoint];
-    for pair in args.windows(2).filter(|p| p[0] == "--backup-pool") {
-        pools.push(self::endpoint(&pair[1])?);
-    }
     let retries = get("--retries").unwrap_or("1").parse::<usize>()?;
     let pause = get("--retry-pause").unwrap_or("5").parse::<u64>()?;
     let failback = get("--failback").unwrap_or("120").parse::<u64>()?;
@@ -280,6 +292,8 @@ pub fn run(args: &[String]) -> Result<()> {
         board.clone(),
     )));
     stats.bus = bus;
+    stats.print_every = Duration::from_secs(interval);
+    stats.account.address = user.to_owned();
     let mut busy = Duration::ZERO;
     let mut wait = Duration::ZERO;
     let mut accepted = 0usize;
@@ -294,6 +308,7 @@ pub fn run(args: &[String]) -> Result<()> {
     while !expired(stats.start) && accepted < count {
         let current = &pools[index];
         stats.endpoint = current.label();
+        select_account(&mut stats, current);
         println!("VNM | {worker} | {kind} | {} | fee 0%", stats.endpoint);
         let mut gpu_failure = false;
         let result = (|| -> Result<()> {
@@ -318,6 +333,7 @@ pub fn run(args: &[String]) -> Result<()> {
                             index = 0;
                             failures = 0;
                             stats.endpoint = pools[0].label();
+                            select_account(&mut stats, &pools[0]);
                             println!("VNM primary restored | {}", stats.endpoint);
                         }
                     }
@@ -489,6 +505,36 @@ pub fn run(args: &[String]) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn primary_job_probe() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let pool = endpoint(&listener.local_addr().unwrap().to_string()).unwrap();
+        let server = std::thread::spawn(move || {
+            for version in ["20000000", "20000400"] {
+                let stream = listener.accept().unwrap().0;
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut input: Input = BufReader::new(Box::new(stream));
+                assert_eq!(read(&mut input).unwrap()["params"][1], "rig");
+                send(&mut input, json!({"id":1,"result":[[],"01020304",4]})).unwrap();
+                assert_eq!(read(&mut input).unwrap()["params"][0], "wallet");
+                send(&mut input, json!({"id":2,"result":true})).unwrap();
+                send(
+                    &mut input,
+                    json!({"method":"mining.set_target","params":["fe".repeat(32)]}),
+                )
+                .unwrap();
+                send(&mut input,json!({"method":"mining.notify","params":["job","00".repeat(32),"00","00",[],version,"1e00ffff","01000000",true]})).unwrap();
+            }
+        });
+        for ok in [false, true] {
+            let (mut session, en, _) = connect(&pool, "wallet", "rig").unwrap();
+            let job = next_job(&mut session).unwrap();
+            assert_eq!(header(&job.1["params"], &en, "00000000").is_ok(), ok);
+        }
+        server.join().unwrap();
+    }
+    #[test]
     fn fees_and_networks() {
         for url in [
             "stratum+ssl://pool.example:443",
@@ -508,6 +554,7 @@ mod tests {
             }
         }
         assert!(endpoint("http://server:80").is_err());
+        assert!(pools(&["--backup-pool".into(), "NONCEFOUNDRY.online:19501".into()]).is_err());
         assert!(!valid("V111111111111111111111111111111111"));
     }
 }

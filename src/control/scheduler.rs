@@ -85,6 +85,10 @@ fn value<'a>(args: &'a [String], keys: &[&str]) -> Option<&'a str> {
         .find(|pair| keys.contains(&pair[0].as_str()))
         .map(|pair| pair[1].as_str())
 }
+pub(super) fn atho(args:&[String])->bool {
+    value(args,&["--coin","--algo","-a"]).is_some_and(|s|s.eq_ignore_ascii_case("atho"))
+}
+pub(super) fn separate(args:&[String])->bool {atho(args)||vnm(args)}
 pub(super) fn vnm(args:&[String])->bool {
     value(args,&["--coin","--algo","-a"]).is_some_and(|s|s.eq_ignore_ascii_case("vnm"))
 }
@@ -105,7 +109,7 @@ fn split(args: Vec<String>, count: usize) -> Result<Vec<Vec<String>>> {
     if let Some(v) = value(&args, &["--intensity"]).filter(|s| *s != "auto") {
         intensity(v, n)?;
     }
-    if n == 1 && !vnm(&args) {
+    if n == 1 && !separate(&args) {
         return Ok(vec![args]);
     }
     let worker = value(&args, &["--worker"]).unwrap_or("gpu");
@@ -129,7 +133,7 @@ fn split(args: Vec<String>, count: usize) -> Result<Vec<Vec<String>>> {
                         },
                     ]);
                 }
-                "--no-tune" | "--retune" | "--portable" => a.push(k.clone()),
+                "--no-tune" | "--retune" | "--portable" | "--serial" | "--until-block" => a.push(k.clone()),
                 _ => {
                     a.push(k.clone());
                     a.push(iter.next().context("Missing value")?.clone());
@@ -140,7 +144,11 @@ fn split(args: Vec<String>, count: usize) -> Result<Vec<Vec<String>>> {
             "--device".into(),
             id.to_string(),
             "--worker".into(),
-            if n==1 {worker.to_owned()}else{crate::multi::worker(worker, id)?},
+            if n==1 {worker.to_owned()} else if atho(&args) {
+                ensure!(worker.is_ascii() && !worker.is_empty() && worker.len()<=24,"Invalid ATHO worker");
+                let suffix=format!("_{id}");
+                format!("{}{}", &worker[..worker.len().min(24-suffix.len())],suffix)
+            } else {crate::multi::worker(worker, id)?},
         ]);
         jobs.push(a);
     }
@@ -186,6 +194,17 @@ mod tests {
             let (base, n) = allocate(&l, &raw).unwrap().unwrap();
             assert_eq!(base, prefix | (((255u64 << 32) + (i << 26)) & ((1 << 40)-1)));
             assert_eq!(n, 1 << 26);
+        }
+    }
+    #[test]
+    fn atho_devices(){
+        let args="--coin atho --devices 2,0 --mode SOLO --worker abcdefghijklmnopqrstuvwx --intensity 95,85 --until-block".split_whitespace().map(String::from).collect();
+        let jobs=split(args,3).unwrap();
+        assert_eq!(jobs.len(),2);
+        for (i,row) in jobs.iter().enumerate(){
+            assert_eq!(value(row,&["--worker"]).unwrap(),format!("abcdefghijklmnopqrstuv_{}",[2,0][i]));
+            assert_eq!(value(row,&["--intensity"]),Some(["95","85"][i]));
+            assert!(row.contains(&"--until-block".to_owned()));
         }
     }
     #[test]

@@ -5,14 +5,21 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn refused_primary_reaches_backup_with_user_login() {
+    check_login("VARV", "big1qn8m4xh5tdsgyekk59njcpczjr4ky75yxry0qxv");
+}
+#[test]
+fn bi3_reaches_backup_with_user_login() {
+    check_login("BI3", "bi31qehd42s7vgzf2e6lqfvxhh4y2scrx8xykm6mcde");
+}
+fn check_login(coin: &str, address: &str) {
     // Reserve a primary port and drop each connection before the handshake.
     let primary = TcpListener::bind("127.0.0.1:0").unwrap();
     let backup = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = "big1qn8m4xh5tdsgyekk59njcpczjr4ky75yxry0qxv";
+
     let mut child = Command::new(env!("CARGO_BIN_EXE_noncefoundryminer"))
         .args([
             "--coin",
-            "VARV",
+            coin,
             "--threads",
             "1",
             "--address",

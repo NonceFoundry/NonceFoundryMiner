@@ -384,6 +384,30 @@ mod tests {
         (pool, server)
     }
     #[tokio::test]
+    async fn primary_needs_valid_work() {
+        let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pool=Pool::parse_with(&listener.local_addr().unwrap().to_string(),false).unwrap();
+        let server=tokio::spawn(async move {
+            let header=include_str!("eproof.txt").split_whitespace().next().unwrap();
+            for diff in [0,1<<28] {
+                for (path, body) in [
+                    ("/status",serde_json::json!({"pool":"test"})),
+                    ("/work/login?worker=rig",serde_json::json!({"header":header,"share_difficulty":diff,"nonce_prefix":"0"}))
+                ] {
+                    let mut stream=listener.accept().await.unwrap().0;
+                    let mut raw=Vec::new();
+                    while !raw.ends_with(b"\r\n\r\n") {raw.push(stream.read_u8().await.unwrap());}
+                    assert!(raw.starts_with(format!("GET {path} ").as_bytes()));
+                    let reply=format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",body.to_string().len());
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        assert!(!available(&pool,"login.rig").await);
+        assert!(available(&pool,"login.rig").await);
+        server.await.unwrap();
+    }
+    #[tokio::test]
     async fn a_share_is_sent_again_until_it_is_answered() {
         let (pool, server) = pretend(vec![
             "HTTP/1.1 503 x\r\nContent-Length: 0\r\n\r\n",

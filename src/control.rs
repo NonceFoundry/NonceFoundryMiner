@@ -283,6 +283,10 @@ fn config(v: Value) -> Result<Plan> {
         for (k, x) in section.as_object().unwrap() {
             match k.as_str() {
                 "coin" => continue,
+                "mode" if coin.symbol=="atho"=>ensure!(matches!(x.as_str(),Some("PPLNS"|"SOLO")),"Expected PPLNS or SOLO"),
+                "backend" if coin.symbol=="atho"=>ensure!(matches!(x.as_str(),Some("opencl"|"cuda"|"auto")),"Invalid backend"),
+                "pool" | "backup_pool" if coin.symbol=="atho"=>{crate::atho::endpoint(x.as_str().context("Expected TLS URL")?)?;},
+                "refresh_ms" if coin.symbol=="atho"=>ensure!((250..=5000).contains(&number(x)?),"Invalid refresh interval"),
                 "batch" if coin.symbol=="vnm" => ensure!(matches!(number(x)?,65536|131072|262144),"Invalid batch"),
                 "backend" if coin.symbol=="vnm" => ensure!(matches!(x.as_str(),Some("opencl"|"cuda")),"Expected opencl or cuda"),
                 "pool" | "backup_pool" => {
@@ -313,7 +317,7 @@ fn config(v: Value) -> Result<Plan> {
                 "print_time" => ensure!((1..=3600).contains(&number(x)?), "Invalid print_time"),
                 "retry_pause" => ensure!((1..=600).contains(&number(x)?), "Invalid retry_pause"),
                 "retries" => ensure!(number(x)? <= 100, "Invalid retries"),
-                "no_tune" | "portable" => {
+                "no_tune" | "portable" if !matches!(coin.symbol,"atho"|"vnm") => {
                     if x.as_bool().context("Expected boolean")? {
                         args.push(format!("--{}", k.replace('_', "-")))
                     }
@@ -375,7 +379,10 @@ fn launch(
 ) -> Result<Running> {
     let mut state = channels.senders.lock().unwrap();
     let isolated = channels.isolated && scheduler::gpu_job(args);
-    let mut child = Command::new(std::env::current_exe()?)
+    let mut command=Command::new(std::env::current_exe()?);
+    #[cfg(test)]
+    command.env("TEST_ATTEMPT",restarts.to_string());
+    let mut child = command
         .args(args)
         .env("NFM_CHILD", "1")
         .env("NFM_ISOLATED", if isolated { "1" } else { "0" })
@@ -421,7 +428,7 @@ fn launch(
                     }
                     v["restarts"] = json!(restarts);
                     let gpu = v["idx"].as_u64().unwrap_or_default();
-                    if v["kind"] == "GPU"
+                    if matches!(v["kind"].as_str(),Some("GPU" | "CPU"))
                         && matches!(v["state"].as_str(), Some("Mining" | "Dev fee" | "Bench"))
                         && v["hps"].as_f64() == Some(0.)
                     {
@@ -473,9 +480,12 @@ fn expired(rows: &Rows, id: usize, start: Instant, limit: u64) -> bool {
 }
 fn run(mut p: Plan) -> Result<()> {
     for job in &p.jobs {
+        if scheduler::atho(job) && scheduler::gpu_job(job) {
+            crate::atho::validate_job(job)?;
+        }
         if scheduler::vnm(job) && scheduler::gpu_job(job) && !job.iter().any(|a|a=="--bench"){
             let get=|key:&str|job.windows(2).find(|a|a[0]==key).map(|a|a[1].as_str());
-            crate::vnm::endpoint(get("--pool").or_else(||get("-o")).context("VNM requires --pool HOST:PORT")?)?;
+            crate::vnm::pools(job)?;
             ensure!(get("--address").is_some_and(crate::vnm::valid),"Invalid VNM payout address");
         }
     }
@@ -483,7 +493,7 @@ fn run(mut p: Plan) -> Result<()> {
     if !isolated {
         let mut jobs=vec![];
         for args in p.jobs {
-            if scheduler::vnm(&args) && scheduler::gpu_job(&args) {
+            if scheduler::separate(&args) && scheduler::gpu_job(&args) {
                 jobs.extend(scheduler::expand(vec![args])?);
             } else {jobs.push(args)}
         }
@@ -496,7 +506,9 @@ fn run(mut p: Plan) -> Result<()> {
         p.watch == 0 || p.watch >= 30,
         "Watchdog minimum is 30 seconds"
     );
-    let stop = crate::stop_signal()?;
+    supervise(p,isolated,crate::stop_signal()?)
+}
+fn supervise(p: Plan, isolated: bool, stop: Arc<std::sync::atomic::AtomicBool>) -> Result<()> {
     let rows = Rows::default();
     if p.api != 0 {
         api(p.api, rows.clone())?;
@@ -666,6 +678,9 @@ pub fn prepare() -> Result<Option<Vec<String>>> {
         }
         _ => {}
     }
+    if scheduler::separate(&args) && args.iter().any(|a|matches!(a.as_str(),"-h"|"--help"|"--list"|"--version")){
+        return Ok(Some(vec![args.iter().find(|a|matches!(a.as_str(),"-h"|"--help"|"--list"|"--version")).unwrap().clone()]));
+    }
     let mut p = Plan::default();
     let mut rest = vec![];
     let mut it = args.into_iter();
@@ -686,7 +701,7 @@ pub fn prepare() -> Result<Option<Vec<String>>> {
             _ => {
                 let flag = matches!(
                     a.as_str(),
-                    "--no-tune"
+                    "--until-block" | "--serial" | "--no-tune"
                         | "--portable"
                         | "--retune"
                         | "--list"
@@ -707,27 +722,50 @@ pub fn prepare() -> Result<Option<Vec<String>>> {
             }
         }
     }
+    let mut coins=rest.windows(2).filter(|p|matches!(p[0].as_str(),"--coin"|"-a"|"--algo")).map(|p|p[1].as_str());
+    if let Some(first)=coins.next(){
+        ensure!(coins.all(|c|c.eq_ignore_ascii_case(first)),"Conflicting coin or algorithm");
+    }
+    if scheduler::separate(&rest) {
+        let mut i=0;
+        while i<rest.len(){
+            match rest[i].as_str(){
+                "--test" => {rest[i]="--bench".into();rest.insert(i+1,"3".into());},
+                "-u"=>rest[i]="--address".into(),
+                "-o"=>rest[i]="--pool".into(),
+                "--benchmark-seconds"=>rest[i]="--bench".into(),
+                "--run-seconds"=>rest[i]="--seconds".into(),
+                "--serial"|"--until-block"|"--preview"=>{i+=1;continue},
+                _=>{}
+            }
+            i+=2;
+        }
+    }
+    if rest.iter().any(|a|a=="--bench"){
+        let duration=rest.windows(2).find(|p|p[0]=="--bench").context("Missing benchmark duration")?[1].parse::<u64>()?;
+        ensure!(duration>0 && !rest.iter().any(|a|a=="--seconds"),"Use a positive benchmark duration without --seconds");
+    }
     if let Some(n) = all {
         ensure!(
             rest.iter().all(|s| s == "--no-tune"),
             "Only --no-tune supported with --bench-all"
         );
         p.all = true;
-        for c in crate::pool::COINS {
+        for c in crate::pool::COINS.into_iter() {
             let mut a = vec![
                 "--coin".into(),
                 c.symbol.into(),
                 "--bench".into(),
                 n.to_string(),
             ];
-            a.extend(rest.clone());
+            if !matches!(c.symbol,"atho"|"vnm"){a.extend(rest.clone());}
             p.jobs.push(a);
         }
-    } else if (scheduler::vnm(&rest) && scheduler::gpu_job(&rest)) || p.watch > 0 || p.api > 0 || p.interactive || p.log.is_some() || p.pool_stats {
+    } else if (scheduler::separate(&rest) && scheduler::gpu_job(&rest)) || p.watch > 0 || p.api > 0 || p.interactive || p.log.is_some() || p.pool_stats {
         ensure!(
             rest.iter().any(|a| matches!(
                 a.as_str(),
-                "--address" | "--bench" | "--test" | "--list" | "--preview"
+                "--address" | "-u" | "--bench" | "--benchmark-seconds" | "--test" | "--list" | "--preview"
             )),
             "Supervised mining requires --address"
         );
@@ -796,7 +834,39 @@ mod tests {
         }
     }
     #[test]
-    fn zero_speed_restarts_only_active_gpu() {
+    fn simulated_gpu(){
+        if std::env::var_os("TEST_ATTEMPT").is_none(){return}
+        report(json!({"idx":0,"kind":"GPU","coin":"ATHO","state":"Mining","hps":123}));
+        if std::env::var("TEST_ATTEMPT").unwrap()=="0"{
+            thread::sleep(Duration::from_secs(12));
+        }
+    }
+    #[test]
+    fn simulated_cpu(){
+        if std::env::var_os("TEST_ATTEMPT").is_none(){return}
+        for _ in 0..22{
+            report(json!({"idx":0,"kind":"CPU","coin":"BI3","state":"Mining","hps":456}));
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+    #[test]
+    fn dual_watchdog_isolates_stalled_worker(){
+        let path=std::env::temp_dir().join(format!("dual-watch-{}.log",std::process::id()));
+        let _=std::fs::remove_file(&path);
+        let jobs=["gpu","cpu"].into_iter().map(|kind|vec!["--exact".into(),format!("control::tests::simulated_{kind}"),"--nocapture".into()]).collect();
+        let p=Plan{jobs,watch:1,log:Some(path.clone()),..Default::default()};
+        supervise(p,true,Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
+        let log=std::fs::read_to_string(&path).unwrap();
+        let _=std::fs::remove_file(path);
+        assert_eq!(log.matches("\"coin\":\"ATHO\"").count(),2,"{log}");
+        assert_eq!(log.matches("\"coin\":\"BI3\"").count(),22,"{log}");
+        let mut lines=log.lines().filter(|s|s.contains(PREFIX));
+        assert!(lines.any(|s|s.contains("BI3")));
+        assert!(lines.any(|s|s.contains("ATHO")));
+        assert!(lines.any(|s|s.contains("BI3")));
+    }
+    #[test]
+    fn zero_speed_restarts_only_active_workers() {
         let rows = Rows::default();
         let now = Instant::now();
         rows.lock()

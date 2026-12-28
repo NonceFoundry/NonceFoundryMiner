@@ -18,20 +18,25 @@ for item in info['coins']:
     name = item['symbol'].upper()
     if name=="ATHO":
         for mode in ("PPLNS","SOLO"):
-            scripts["ATHO"+("_SOLO" if mode=="SOLO" else "")]=header+f'''printf "Public ATHO address: "
-IFS= read -r WALLET
-exec ./noncefoundryminer --coin ATHO --mode {mode} --pool tls://noncefoundry.online:19511 --address "$WALLET" "$@"
+            scripts["ATHO"+("_SOLO" if mode=="SOLO" else "")]=header+f'''if [ -z "$WALLET" ]; then printf "Public ATHO address: "; IFS= read -r WALLET; fi
+printf "Worker name [$WORKER]: "
+IFS= read -r RIG
+[ -n "$WALLET" ] || exit 1
+exec ./noncefoundryminer --coin ATHO --watchdog 60 --worker "${{RIG:-$WORKER}}" --mode {mode} --pool tls://noncefoundry.online:19511 --address "$WALLET" "$@"
 '''
         continue
-    pool = 'stratum+tcp://noncefoundry.online:19501' if name=='VNM' else item['pool']
+    pool = item['pool']
     if not re.fullmatch('[A-Z0-9_-]+',name) or name in scripts or name == 'YESPOWER':
         raise ValueError(name)
     if name!="VNM" and not re.fullmatch(r'(?:stratum[+](?:tcp|ssl|tls)://)?[a-zA-Z0-9.-]+:[0-9]{1,5}',pool):
         raise ValueError(pool)
-    scripts[name] = header + f'POOL="{pool}"\nexec ./noncefoundryminer --coin {name} --pool "$POOL" --worker "$WORKER" --address "$WALLET" "$@"\n'
+    scripts[name] = header + f'POOL="{pool}"\nexec ./noncefoundryminer --coin {name} --watchdog 60 --pool "$POOL" --worker "$WORKER" --address "$WALLET" "$@"\n'
+    if name!="VNM":
+        prompt=f'if [ -z "$WALLET" ]; then printf "Public {name} address: "; IFS= read -r WALLET; fi\n[ -n "$WALLET" ] || exit 1\n'
+        scripts[name]=scripts[name].replace('exec ./',prompt+'exec ./')
     if name=="VNM":
         prompt='echo "Veinium mainnet launches 2 January 2027 at 17:00 UTC. Mining opens once the node is synced. Check https://noncefoundry.online/vnm"\necho "Pool $POOL"\nif [ -z "$POOL" ]; then printf "VNM Stratum host:port: "; IFS= read -r POOL; fi\n[ -n "$POOL" ] || exit 1\nif [ -z "$WALLET" ]; then printf "Public VNM address: "; IFS= read -r WALLET; fi\n'
-        scripts[name]=scripts[name].replace('exec ./',prompt+'exec ./').replace(' --coin VNM',' --coin VNM --watchdog 60')
+        scripts[name]=scripts[name].replace('exec ./',prompt+'[ -n "$WALLET" ] || exit 1\nexec ./')
         scripts['VNM_SOLO']=scripts[name].replace('19501','19502')
 scripts['YESPOWER'] = header + '''printf 'Pool host:port: '
 IFS= read -r pool
@@ -49,7 +54,7 @@ with tarfile.open(dest,'w:gz') as archive:
         entry.mode = mode
         entry.size = len(data)
         archive.addfile(entry,io.BytesIO(data))
-    for file in [exe,src/'libqtcu.so',src/'libathocu.so',root/'LICENSE',root/'CHANGELOG.md',root/'README.md',root/'config.example.json']:
+    for file in [exe,src/'libqtcu.so',src/'libathocu.so',root/'LICENSE',root/'THIRD-PARTY-NOTICES.txt',root/'CHANGELOG.md',root/'README.md',root/'config.example.json']:
         add(file.name,file.read_bytes(),0o755 if file == exe else 0o644)
     if 'VNM' in scripts:
         add('libvnmcu.so',(src/'libvnmcu.so').read_bytes(),0o644)

@@ -1,20 +1,20 @@
-# NonceFoundry Miner v2.1.0
+# NonceFoundry Miner v2.2.0
 
 **ATHO**, **QTMC**, **VNM** and **EPROOF** on AMD & NVIDIA GPUs (OpenCL) · **VARV** and **BI3** on CPU (Yespower) · Windows x64 / Linux x86_64 · **0% dev fee on NonceFoundry, 1% elsewhere** (ATHO, VNM, EPROOF and unmatched Yespower profiles: 0%)
 
 ## Atho GPU mining
 
-Run `start_ATHO` for PPLNS or `start_ATHO_SOLO` for SOLO. Paste your public ATHO address without a worker suffix. ATHO uses one GPU per process with no miner fee. NVIDIA uses CUDA when available. Use `--backend opencl` to force OpenCL. Both backends require an OpenCL driver for device detection.
+Run `start_ATHO` for PPLNS or `start_ATHO_SOLO` for SOLO. Paste your public ATHO address without a worker suffix. Add `--worker rig01` on the command line to track a rig across reconnects. Use 1–24 letters (A–Z, a–z), digits, underscores or hyphens. HiveOS uses the rig name. Payouts still go to the base address. ATHO uses one GPU per process with no miner fee. NVIDIA uses CUDA when available. Use `--backend opencl` to force OpenCL. Both backends require an OpenCL driver for device detection.
 
 ```text
 noncefoundryminer --coin ATHO --pool tls://noncefoundry.online:19511 --address YOUR_ATHO_ADDRESS --mode PPLNS --device 0
 ```
 
-Use `--mode SOLO` for solo mining. Add `--until-block` to exit after your first accepted block or `--shares 10` for a short test. Remote connections require TLS and the atho-nf/1 protocol. On HiveOS use `coin=atho mode=PPLNS devices=0` with that TLS URL. ATHO runs in standalone mode without the dual mining or HiveOS telemetry features.
+Use `--mode SOLO` for solo mining. Add `--until-block` to exit after your first accepted block or `--shares 10` for a short test. Remote connections require TLS and the atho-nf/1 protocol. On HiveOS use `coin=atho mode=PPLNS devices=0` with that TLS URL. Use `--devices all` or a list such as `--devices 0,2` to launch a worker per GPU. The parallel client supports watchdog, backup pool, API and HiveOS statistics. Use a distinct TLS endpoint for the backup.
 
 [NonceFoundry ATHO](https://noncefoundry.online/atho) charges 1.5% for the last 63 PPLNS shares or 1% for SOLO. Payouts follow 200 confirmations.
 
-Choose a coin with `--coin VARV` or `--coin BI3`. The same option accepts QTMC, VNM and EPROOF. You can also use `-a`: `qtmc`, `eproof`, `varv`, `bi3`, or `yespower` with your own parameters.
+Choose a coin with `--coin VARV` or `--coin BI3`. The same option accepts QTMC, ATHO, VNM and EPROOF. You can also use `-a`: `qtmc`, `eproof`, `varv`, `bi3`, or `yespower` with your own parameters.
 
 Run `noncefoundryminer --diagnostics` to list CPU features, OpenCL devices and CUDA library presence. This does not benchmark or verify the CUDA driver. Use `--check-config config.json` to check settings and local GPU selection offline. Pool access and payout eligibility are not tested.
 
@@ -33,7 +33,7 @@ Veinium mainnet launches 2 January 2027 at 17:00 UTC. Mining opens once the node
 | PPLNS | `stratum+tcp://noncefoundry.online:19501` | `start_VNM.bat` | `./start_VNM.sh` |
 | SOLO | `stratum+tcp://noncefoundry.online:19502` | `start_VNM_SOLO.bat` | `./start_VNM_SOLO.sh` |
 
-Enter your public VNM mainnet address. The launchers retry while the pool is locked. To use another compatible pool, edit POOL in the launcher. On HiveOS set Pool URL and use `coin=vnm devices=all backend=opencl`. The VNM HiveOS preset is GPU-only.
+Enter your public VNM mainnet address. The launchers retry while the pool is locked. To use another compatible pool, edit POOL in the launcher. On HiveOS set Pool URL and use `coin=vnm devices=all backend=opencl`. VNM and ATHO can run alongside VARV or BI3 in HiveOS dual mode.
 
 `--coin vnm --pool stratum+tcp://noncefoundry.online:19501 --address YOUR_VNM_ADDRESS --backend opencl --devices all --batch 262144 --watchdog 60`
 
@@ -41,9 +41,9 @@ Use `--backend cuda` for NVIDIA. Each GPU opens a separate session. The server m
 
 ## Dual mining and monitoring
 
-Run `noncefoundryminer --config config.example.json` for a 12-second offline test. Copy the file to `config.json` for your own settings. The miner reads it only with `--config config.json`.
+Run `noncefoundryminer --config config.example.json` for a 12-second offline test. Copy the file to `config.json` for your own settings. Remove `bench` and add both public payout addresses before mining. The included start files enable a 60-second watchdog for the six built-in coins.
 
-For live mining, remove `bench` and set a public payout address in each section. Omit a section to use one device type. VNM requires an explicit `pool`. Other coins use their default endpoint unless you set `pool`. Never enter private keys.
+For live mining, remove `bench` and set a public payout address in each section. Omit a section to use one device type. All six coins use their default endpoint unless you set `pool`. VNM defaults to PPLNS on port 19501. Never enter private keys.
 
 ```json
 {
@@ -54,11 +54,11 @@ For live mining, remove `bench` and set a public payout address in each section.
 }
 ```
 
-- Choose QTMC, VNM or EPROOF for GPU and VARV or BI3 for CPU. CPU and GPU workers report separately. HiveOS dual mode is described below.
+- Choose QTMC, ATHO, VNM or EPROOF for GPU and VARV or BI3 for CPU. CPU and GPU workers report separately. HiveOS dual mode is described below.
 - Use `--devices 2,0 --intensity 85,60` for separate GPU duty cycles in selection order. A single percentage applies to all selected cards. Values range from 1 to 100. This inserts delays between batches and does not set a power limit.
 - `--watchdog 60` restarts a failed or silent worker up to three times. The minimum timeout is 30 seconds. Startup allows at least 180 seconds before the first heartbeat. With the watchdog enabled each GPU has its own process. Restarts reset worker counters but retain pause, intensity adjustments and the remaining time limit. Press Ctrl+C to stop.
 - `--api-port 4067` enables read-only `GET http://127.0.0.1:4067/stats`. Each worker reports speed in H/s. Mining results include accepted, rejected and stale counts, the last and mean share response times in milliseconds, and available GPU sensor readings. Stale counts use pool replies, including Stratum code 21. Developer replies are excluded. API and watchdog are off unless configured.
-- `--bench-all 15 --no-tune` benchmarks QTMC, EPROOF, VARV and BI3 in sequence, 15 seconds each. No wallet or pool connection is needed. Use `--coin vnm --bench 15` for VNM.
+- `--bench-all 15 --no-tune` benchmarks QTMC, EPROOF, VARV, BI3, VNM and ATHO in sequence, 15 seconds each. No wallet or pool connection is needed. Use `--coin SYMBOL --bench 15` for one coin.
 
 ## Console and monitoring
 
@@ -84,7 +84,7 @@ Set `"pool_stats": true` or pass `--pool-stats` to request wallet statistics onc
 
 `avg_hps` lists 1, 5 and 15 minute speeds, using elapsed time until each window fills. Best share is the highest estimated work of a submitted user candidate, including rejected candidates. The measured fee is developer work divided by eligible user and developer work. Exempt work is counted separately. Incomplete cycles may show less than 1%.
 
-`--watchdog 60` also detects a GPU reporting zero speed during active work. Waiting for a job, cooling and manual pauses do not count as zero-speed failures. Use `--log-file miner.log --log-mb 5` to keep worker output and statistics with three rotated backups. In JSON use `log_file` and `log_mb` at the top level.
+`--watchdog 60` also detects a CPU or GPU worker reporting zero speed during active work. Waiting for a job, cooling and manual pauses do not count as zero-speed failures. Use `--log-file miner.log --log-mb 5` to keep worker output and statistics with three rotated backups. In JSON use `log_file` and `log_mb` at the top level.
 
 ## Multiple GPUs
 
@@ -103,13 +103,13 @@ You can start the miner from Command Prompt (CMD) or PowerShell. Both run the sa
 
 ### 1. Check the ZIP before extracting it
 
-Download the Windows ZIP from the release. In File Explorer, open the folder containing the ZIP, type `cmd` in the address bar and press Enter. Run this command for **v2.1.0**.
+Download the Windows ZIP from the release. In File Explorer, open the folder containing the ZIP, type `cmd` in the address bar and press Enter. Run this command for **v2.2.0**.
 
 ~~~bat
-certutil -hashfile NonceFoundryMiner-2.1.0-Windows-x64.zip SHA256
+certutil -hashfile NonceFoundryMiner-2.2.0-Windows-x64.zip SHA256
 ~~~
 
-Compare the result with the Windows ZIP entry in SHA256SUMS.txt. Ignore letter case. If the values differ, stop. A match confirms the file matches the release checksum. It does not establish that the software is safe.
+Compare the result with the Windows ZIP entry in SHA256SUMS-2.2.0.txt. Ignore letter case. If the values differ, stop. A match confirms the file matches the release checksum. It does not establish that the software is safe.
 
 ### 2. Choose a GPU
 
@@ -158,7 +158,7 @@ EPROOF (Eonproof) uses SHA3-256. Create a wallet with the official [Eonproof sof
 
 - Check the kernel and your speed first with `-a eproof --test` and `-a eproof --bench 30`.
 - The miner speaks the HTTP protocol of the official Eonproof pool software, so other compatible pools work too. The connection is not encrypted.
-- VNM and EPROOF have no developer fee on any pool.
+- ATHO, VNM and EPROOF have no developer fee on any pool.
 
 ## VARV and BI3 on CPU
 
@@ -191,35 +191,35 @@ For dual mode use a GPU wallet and pool as primary. Example extra arguments:
 coin=qtmc dual=varv cpu-wallet=YOUR_VARV_ADDRESS threads=4 intensity=auto
 ```
 
-Use `dual=bi3` for BI3 and `cpu-pool=HOST:PORT` to override the secondary pool. Dual mode uses the built-in watchdog. GPU and CPU rates are separate in `hs` and `hs2`. Single-mode backup and tuning flags are not accepted in this dual preset.
+Use `dual=bi3` for BI3 and `cpu-pool=HOST:PORT` to override the secondary pool. GPU and CPU rates are separate in `hs` and `hs2`. Set `backup=HOST:PORT` for the GPU and `cpu-backup=HOST:PORT` for the CPU. ATHO requires `tls://HOST:PORT`. Both workers use `retries=1 retry-pause=5 failback=120` by default. HiveOS uses a 60-second watchdog for single mode and 90 seconds for dual. Set `watchdog=0` to disable it or choose at least 30 seconds. Set GPU temperature limits with `temp-stop=85 temp-resume=75`.
 
 1. Add your public wallet address for the coin. Create a Flight Sheet and select that wallet.
 2. Set **Pool** to **Configure in miner** and **Miner** to **Custom**. Open **Setup Miner Config**.
-3. Use [the HiveOS archive](https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.1.0/noncefoundryminer-2.1.0-HiveOS.tar.gz) in **Installation URL**.
+3. Use [the HiveOS archive](https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.2.0/noncefoundryminer-2.2.0-HiveOS.tar.gz) in **Installation URL**.
 
 | Field | Value |
 | --- | --- |
 | Miner name | `noncefoundryminer` |
-| Hash algorithm | `vnm`, `qtmc`, `eproof`, `varv` or `bi3`. Set the same coin in Extra config. |
+| Hash algorithm | `atho`, `vnm`, `qtmc`, `eproof`, `varv` or `bi3`. Set the same coin in Extra config. |
 | Wallet and worker template | `%WAL%.%WORKER_NAME%` |
-| Pool URL | VNM `noncefoundry.online:19501` / `19502`, QTMC `noncefoundry.online:3443` / `3444`, EPROOF `stratum+tcp://noncefoundry.online:19441` / `19442`, VARV `stratum+tcp://noncefoundry.online:19421` / `19422`, BI3 `stratum+tcp://noncefoundry.online:19431` / `19432` |
+| Pool URL | ATHO `tls://noncefoundry.online:19511`, VNM `noncefoundry.online:19501` / `19502`, QTMC `noncefoundry.online:3443` / `3444`, EPROOF `stratum+tcp://noncefoundry.online:19441` / `19442`, VARV `stratum+tcp://noncefoundry.online:19421` / `19422`, BI3 `stratum+tcp://noncefoundry.online:19431` / `19432` |
 | Pass | `x` |
-| Extra config arguments | VNM `coin=vnm backend=opencl`. QTMC: blank for all GPUs. EPROOF: `algo=eproof`. VARV: `algo=varv`. BI3: `algo=bi3`. |
+| Extra config arguments | ATHO `coin=atho mode=PPLNS`. VNM `coin=vnm backend=opencl`. QTMC: blank for all GPUs. EPROOF: `algo=eproof`. VARV: `algo=varv`. BI3: `algo=bi3`. |
 
-4. Save the Flight Sheet and apply it to the rig. Each GPU gets a worker suffix such as `_0`. Check the miner log for **ACCEPT**.
+4. Save the Flight Sheet and apply it to the rig. Multi-GPU workers use suffixes such as `_0`. Check the accepted share count in the miner log.
 
-For VARV or BI3 the rig runs one CPU process. Add `threads=8` to set the thread count, for example `coin=BI3 threads=8` or `algo=bi3 threads=8`. For QTMC and EPROOF, use `devices=0,2` to limit mining to OpenCL indices 0 and 2. Add `--no-tune` for faster startup or `--portable` for generic OpenCL. Example: `devices=0,2 --no-tune`.
+For VARV or BI3 the rig runs one CPU process. Add `threads=8` to set the thread count, for example `coin=BI3 threads=8` or `algo=bi3 threads=8`. Use `devices=0,2` to select GPU indices 0 and 2. For QTMC and EPROOF, add `--no-tune` for faster startup or `--portable` for generic OpenCL. Example: `devices=0,2 --no-tune`.
 
 HiveOS integration is experimental. The scripts were tested with simulated devices. Physical HiveOS rigs are unverified. Requires glibc 2.31+, jq and AMD or NVIDIA OpenCL drivers.
 
 ## Linux and troubleshooting
 
-Extract the HiveOS archive on Linux and run `./noncefoundryminer/noncefoundryminer --list`. CLI options match Windows. By default all supported GPUs are selected. Use `--devices 0,2` for a subset or `--device 0` for one card.
+Extract the Linux archive and run `./NonceFoundry/noncefoundryminer --list`. CLI options match Windows. By default all supported GPUs are selected. Use `--devices 0,2` for a subset or `--device 0` for one card.
 
 - No platforms or devices: check the vendor OpenCL driver and the OpenCL ICD loader.
-- No accepted shares: check your wallet, pool and worker. Use a qtmc/1 pool with a 32-bit prefix, mining.set_target and mining.notify. TLS is the default. Use stratum+tcp://host:port only for unencrypted connections.
+- No accepted shares: check your wallet, pool and worker. For QTMC, use a qtmc/1 pool with a 32-bit prefix, mining.set_target and mining.notify. TLS is the default. Use stratum+tcp://host:port only for unencrypted connections.
 - NVIDIA tuning compares kernels and work groups at startup. Compare `--bench 30 --no-tune` with `--bench 30` on the same GPU. Use `--preview` for an offline dashboard example.
-- The miner skips developer work on `noncefoundry.online` and its subdomains, including PPLNS and SOLO. On other hosts, including IP addresses, 1% of hashes per completed cycle go to NonceFoundry PPLNS for the same coin (QTMC over TLS on 3443, VARV on 19421, BI3 on 19431), even when you mine SOLO. Custom Yespower follows the profile mapping above. VNM and EPROOF have no developer fee. Your own work stays on your selected pool. CPU work is counted in hashes, including slow sessions. A failed or stalled fee connection returns to your pool without collecting missed work later. QTMC also checks the PPLNS mode at login. Pool fees are separate.
+- The miner skips developer work on `noncefoundry.online` and its subdomains, including PPLNS and SOLO. On other hosts, including IP addresses, 1% of hashes per completed cycle go to NonceFoundry PPLNS for the same coin (QTMC over TLS on 3443, VARV on 19421, BI3 on 19431), even when you mine SOLO. Custom Yespower follows the profile mapping above. ATHO, VNM and EPROOF have no developer fee. Your own work stays on your selected pool. CPU work is counted in hashes, including slow sessions. A failed or stalled fee connection returns to your pool without collecting missed work later. QTMC also checks the PPLNS mode at login. Pool fees are separate.
 
 ## Nonce prefetch
 

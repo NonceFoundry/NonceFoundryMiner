@@ -31,7 +31,6 @@ pub(super) fn validate(p: &Plan, check_devices: bool) -> Result<()> {
         );
         if coin.symbol=="vnm" {
             if let Some(url)=get("--pool"){crate::vnm::endpoint(url)?;}
-            else {ensure!(get("--bench").is_some(),"VNM requires --pool HOST:PORT");}
             if let Some(b)=get("--backup-pool"){crate::vnm::endpoint(b)?;}
         }
         if let Some(w) = get("--worker") {
@@ -42,13 +41,17 @@ pub(super) fn validate(p: &Plan, check_devices: bool) -> Result<()> {
                 "Invalid worker"
             );
         }
-        if let Some(url) = get("--backup-pool") {
+        if coin.symbol=="atho" {
+            if let Some(w)=get("--worker"){ensure!(w.len()<=24,"ATHO worker too long");}
+            if let Some(b)=get("--backup-pool"){
+                ensure!(b.starts_with("tls://"),"ATHO backup requires TLS");
+                ensure!(!crate::atho::endpoint(b)?.same_endpoint(&crate::atho::endpoint(get("--pool").unwrap_or(coin.default_pool))?),"Duplicate backup");
+            }
+        } else if let Some(url) = get("--backup-pool") {
             let primary = Pool::parse_with(get("--pool").unwrap_or(coin.default_pool), coin.tls())?;
             let other = Pool::parse_with(url, coin.tls())?;
             ensure!(
-                !primary.host.eq_ignore_ascii_case(&other.host)
-                    || primary.port != other.port
-                    || primary.tls != other.tls,
+                !primary.same_endpoint(&other),
                 "Backup duplicates primary"
             );
         }
@@ -118,8 +121,21 @@ pub(super) fn diagnostics() {
 mod tests {
     use super::*;
     #[test]
+    fn dual_coin_matrix() {
+        for gpu in ["atho","vnm","qtmc","eproof"] {
+            for cpu in ["varv","bi3"] {
+                let p=config(json!({"bench":5,"watchdog":60,"gpu":{"coin":gpu,"devices":"0,2","intensity":"85,90","temp_stop":82,"temp_resume":72},"cpu":{"coin":cpu,"threads":2}})).unwrap();
+                validate(&p,false).unwrap();
+                assert_eq!(p.jobs.len(),2);
+            }
+        }
+    }
+    #[test]
     fn invalid_settings() {
         for v in [
+            json!({"bench":2,"gpu":{"coin":"atho","backup_pool":"tls://NONCEFOUNDRY.online:19511"}}),
+            json!({"bench":2,"gpu":{"coin":"atho","backup_pool":"backup.invalid:444"}}),
+            json!({"bench":2,"gpu":{"coin":"vnm","backup_pool":"noncefoundry.online:19501"}}),
             json!({"watchdog":1,"bench":3,"cpu":{"coin":"varv"}}),
             json!({"bench":2,"gpu":{"coin":"QTMC","devices":"1,1"}}),
             json!({"bench":2,"gpu":{"coin":"QTMC","devices":"1,2","intensity":"90,80,70"}}),

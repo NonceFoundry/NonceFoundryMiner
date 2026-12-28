@@ -19,12 +19,17 @@ use std::{
 #[cfg(feature = "cuda")]
 #[path = "atho_cuda.rs"]
 mod cuda;
-#[derive(Parser)]
+#[path = "atho_pipe.rs"]
+mod pipe;
+#[derive(Parser, Clone)]
 struct Args {
-    #[arg(short = 'o', long, required_unless_present = "benchmark_seconds")]
+    #[arg(short = 'o', long, default_value=crate::pool::ATHO.default_pool)]
     pool: Option<String>,
     #[arg(short = 'u', long, required_unless_present = "benchmark_seconds")]
     address: Option<String>,
+    /// Optional worker label, separate from the payout address.
+    #[arg(long, value_parser = worker_name)]
+    worker: Option<String>,
     #[arg(long, default_value = "PPLNS")]
     mode: String,
     #[arg(long, default_value_t = 0)]
@@ -33,13 +38,31 @@ struct Args {
     backend: String,
     #[arg(long, default_value_t = 0)]
     shares: u64,
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, alias = "seconds", default_value_t = 0)]
     run_seconds: u64,
-    #[arg(long,default_value_t=1000,value_parser=clap::value_parser!(u64).range(250..=5000))]
+    #[arg(long,default_value_t=400,value_parser=clap::value_parser!(u64).range(250..=5000))]
     refresh_ms: u64,
     #[arg(long)]
     until_block: bool,
-    #[arg(long, default_value_t = 0)]
+    #[arg(long)]
+    serial: bool,
+    #[arg(long, default_value = "100")]
+    intensity: String,
+    #[arg(long, default_value = "85")]
+    temp_stop: String,
+    #[arg(long, default_value = "75")]
+    temp_resume: String,
+    #[arg(long,default_value_t=10,value_parser=clap::value_parser!(u64).range(1..=3600))]
+    print_time: u64,
+    #[arg(long)]
+    backup_pool: Vec<String>,
+    #[arg(long,default_value_t=1,value_parser=clap::value_parser!(u32).range(0..=100))]
+    retries: u32,
+    #[arg(long,default_value_t=5,value_parser=clap::value_parser!(u64).range(1..=600))]
+    retry_pause: u64,
+    #[arg(long, default_value_t = 120)]
+    failback: u64,
+    #[arg(long, alias = "bench", default_value_t = 0)]
     benchmark_seconds: u64,
 }
 // SHA3-384 absorbs three complete 104-byte blocks before the nonce-bearing tail.
@@ -73,16 +96,157 @@ fn read(s: &mut BufReader<impl Read>) -> Result<Value> {
     ensure!(buf.last() == Some(&b'\n'), "pool disconnected");
     Ok(serde_json::from_slice(&buf)?)
 }
+fn worker_name(value: &str) -> std::result::Result<String, String> {
+    if (1..=24).contains(&value.len())
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+    {
+        Ok(value.to_owned())
+    } else {
+        Err("worker must be 1-24 characters: A-Z, a-z, 0-9, _ or -".into())
+    }
+}
+
+fn login(address: &str, mode: &str, worker: Option<&str>) -> serde_json::Value {
+    let mut msg = json!({"address":address,"mode":mode});
+    if let Some(name) = worker {
+        msg["worker"] = json!(name);
+    }
+    msg
+}
+
+#[cfg(test)]
+#[test]
+fn atho_worker_login() {
+    assert_eq!(
+        login("A", "SOLO", None),
+        json!({"address":"A","mode":"SOLO"})
+    );
+    assert_eq!(login("A", "PPLNS", Some("rx-1_2"))["worker"], "rx-1_2");
+    for bad in ["", "rig.1", "rig 2", "<x>", "abcdefghijklmnopqrstuvwxy"] {
+        assert!(worker_name(bad).is_err());
+    }
+    assert!(worker_name("RX9070_XT-01").is_ok());
+}
+
+pub(crate) fn endpoint(url: &str) -> Result<crate::pool::Pool> {
+    if let Some(host) = url.strip_prefix("tls://") {
+        ensure!(!host.contains("://"), "invalid ATHO endpoint");
+        return crate::pool::Pool::parse_with(host, true);
+    }
+    let local = url.parse::<SocketAddr>()?;
+    ensure!(local.ip().is_loopback(), "ATHO requires tls://host:port");
+    crate::pool::Pool::parse_with(url, false)
+}
+struct Panel {
+    stats: crate::Stats,
+    board: std::sync::Arc<crate::rig::Board>,
+    name: String,
+}
+impl Panel {
+    fn new(args: &Args, d: &opencl3::device::Device) -> Result<Self> {
+        let id = args.device;
+        let name = d.name()?;
+        let bus = crate::gpu::bus(d);
+        let limit = crate::monitor::limits(&args.temp_stop, &args.temp_resume, 1)?[0];
+        if args.intensity == "auto" {
+            crate::control::automatic(true, limit.0)
+        } else {
+            crate::control::set_intensity(crate::control::intensity(&args.intensity, 1)?[0]);
+        }
+        let pool = endpoint(args.pool.as_deref().unwrap())?;
+        let board = crate::rig::Board::new(
+            vec![(id, name.clone(), bus, d.vendor_id()? == 0x10de)],
+            format!("ATHO / {}", args.mode),
+            crate::colors(),
+            args.print_time,
+        );
+        board.thresholds(&[(id, limit)].into_iter().collect());
+        board.monitor();
+        let mut stats = crate::Stats::new(
+            &name,
+            args.worker.as_deref().unwrap_or("gpu"),
+            id,
+            &pool,
+            &crate::pool::ATHO,
+            args.address.as_deref().unwrap_or(""),
+        );
+        stats.bus = bus;
+        stats.account.address = args.address.clone().unwrap_or_default();
+        stats.account.select(
+            pool.own() && std::env::var("NFM_POOL_STATS").as_deref() == Ok("1"),
+            &args.mode.to_lowercase(),
+        );
+        stats.shared = Some(std::sync::Arc::new(crate::multi::Allocator::with_board(
+            board.clone(),
+        )));
+        stats.direct_blocks = Some(0);
+        stats.print_every = Duration::from_secs(args.print_time);
+        Ok(Self { stats, board, name })
+    }
+    fn tick(&mut self, waiting: usize, state: &str) {
+        self.stats.show(&self.name, waiting, state);
+        self.board.tick(false);
+    }
+}
+fn validate_pools(primary: &str, backups: &[String], serial: bool) -> Result<()> {
+    let mut pools = vec![endpoint(primary)?];
+    for url in backups {
+        let next = endpoint(url)?;
+        ensure!(
+            !serial && next.tls,
+            "ATHO backup requires TLS in parallel mode"
+        );
+        ensure!(
+            !pools.iter().any(|p| p.same_endpoint(&next)),
+            "Duplicate pool"
+        );
+        pools.push(next);
+    }
+    Ok(())
+}
+pub(crate) fn validate_job(job: &[String]) -> Result<()> {
+    let get = |key: &str| job.windows(2).find(|p| p[0] == key).map(|p| p[1].as_str());
+    let primary = get("--pool").unwrap_or(crate::pool::ATHO.default_pool);
+    let backups: Vec<_> = job
+        .windows(2)
+        .filter(|p| p[0] == "--backup-pool")
+        .map(|p| p[1].clone())
+        .collect();
+    if get("--bench").is_none() {
+        let addr = get("--address").unwrap_or("");
+        ensure!(
+            addr.len() == 53
+                && addr.bytes().all(|b| b.is_ascii_alphanumeric())
+                && ((!primary.starts_with("tls://") && backups.is_empty())
+                    || addr.starts_with('A')),
+            "Invalid ATHO address"
+        );
+    }
+    validate_pools(primary, &backups, job.iter().any(|k| k == "--serial"))
+}
 pub fn launch(cli: Vec<String>) -> Result<()> {
+    if cli.iter().any(|a| a == "--preview") {
+        crate::rig::preview("ATHO");
+        return Ok(());
+    }
     let mut args = Args::parse_from(cli);
     args.mode.make_ascii_uppercase();
     ensure!(
         matches!(args.mode.as_str(), "PPLNS" | "SOLO"),
         "choose PPLNS or SOLO"
     );
+    ensure!(args.failback == 0 || args.failback >= 5, "invalid failback");
+    validate_pools(
+        args.pool.as_deref().unwrap(),
+        &args.backup_pool,
+        args.serial,
+    )?;
     let devices = crate::gpu::devices()?;
     let d = devices.get(args.device).ok_or(anyhow!("GPU unavailable"))?;
     println!("ATHO {} {}", d.name()?, args.mode);
+    let panel = Panel::new(&args, d)?;
     #[cfg(feature = "cuda")]
     if args.backend != "opencl" && d.vendor_id()? == 0x10de {
         match d
@@ -90,7 +254,9 @@ pub fn launch(cli: Vec<String>) -> Result<()> {
             .map_err(anyhow::Error::from)
             .and_then(cuda::Gpu::new)
         {
-            Ok(mut gpu) => return run(args, "CUDA", |p, base, size| gpu.scan(p, base, size)),
+            Ok(mut gpu) => {
+                return run(args, panel, "CUDA", |p, base, size| gpu.scan(p, base, size))
+            }
             Err(e) if args.backend == "cuda" => return Err(e),
             Err(e) => eprintln!("CUDA unavailable ({e}), using OpenCL"),
         }
@@ -144,6 +310,7 @@ pub fn launch(cli: Vec<String>) -> Result<()> {
         };
         run(
             args,
+            panel,
             if optimized { "AMD media ops" } else { "OpenCL" },
             scan,
         )
@@ -151,6 +318,7 @@ pub fn launch(cli: Vec<String>) -> Result<()> {
 }
 fn run(
     args: Args,
+    mut panel: Panel,
     label: &str,
     mut scan: impl FnMut(&[u64; 31], u64, usize) -> Result<u32>,
 ) -> Result<()> {
@@ -192,13 +360,22 @@ fn run(
         let start = Instant::now();
         let mut hashes = 0u64;
         while start.elapsed().as_secs() < args.benchmark_seconds {
+            if let Some(state) = panel.board.pause(args.device) {
+                panel.tick(0, state);
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            let tick = Instant::now();
             scan(&p, hashes, 1 << 24)?;
+            let busy = tick.elapsed();
+            panel.stats.work += 1 << 24;
+            panel.tick(0, "Bench");
+            crate::control::throttle(busy);
             hashes += 1 << 24
         }
         println!(
-            "ATHO {:.2} MH/s ({} hashes)",
-            hashes as f64 / start.elapsed().as_secs_f64() / 1e6,
-            hashes
+            "Total benchmark {:.3} MH/s",
+            hashes as f64 / start.elapsed().as_secs_f64() / 1e6
         );
         return Ok(());
     }
@@ -208,7 +385,7 @@ fn run(
             .is_some_and(|s| !s.trim().is_empty()),
         "missing ATHO address"
     );
-    let pool = args.pool.ok_or(anyhow!("missing pool"))?;
+    let pool = args.pool.clone().ok_or(anyhow!("missing pool"))?;
     let address = args.address.as_deref().unwrap();
     ensure!(
         address.len() == 53 && address.bytes().all(|b| b.is_ascii_alphanumeric()),
@@ -216,6 +393,9 @@ fn run(
     );
     if pool.starts_with("tls://") {
         ensure!(address.starts_with('A'), "expected an ATHO mainnet address");
+    }
+    if !args.serial {
+        return pipe::mine(&args, Some(&mut panel), scan);
     }
     let mut accepted = 0;
     let mut rejected = 0u64;
@@ -261,7 +441,7 @@ fn run(
             writeln!(
                 s.get_mut(),
                 "{}",
-                json!({"address":args.address,"mode":args.mode})
+                login(address, &args.mode, args.worker.as_deref())
             )?;
             loop {
                 let job = read(&mut s)?;
@@ -292,13 +472,23 @@ fn run(
                         println!("ATHO {t:.2}s accepted={accepted} rejected={rejected} stale={stale} blocks={blocks} effective={:.2} MH/s compute={:.2} MH/s duty={:.1}%",hashes as f64/t/1e6,hashes as f64/compute.as_secs_f64().max(1e-9)/1e6,100.*compute.as_secs_f64()/t);
                         return Ok(());
                     }
+                    if let Some(state) = panel.board.pause(args.device) {
+                        panel.tick(0, state);
+                        std::thread::sleep(Duration::from_millis(200));
+                        writeln!(s.get_mut(), "{}", json!({"refresh":true}))?;
+                        break;
+                    }
                     let tick = Instant::now();
                     let i = scan(&p, base + offset, size)?;
-                    compute += tick.elapsed();
+                    let cost = tick.elapsed();
+                    compute += cost;
+                    panel.stats.work += size as u64;
+                    panel.tick(0, "Mining");
+                    crate::control::throttle(cost);
                     hashes += size as u64;
                     if report.elapsed().as_secs() >= 15 {
                         println!(
-                            "ATHO {:.2} MH/s · {} shares",
+                            "ATHO {:.2} MH/s | {} shares",
                             (hashes - prior) as f64 / report.elapsed().as_secs_f64() / 1e6,
                             accepted
                         );
@@ -313,8 +503,15 @@ fn run(
                             .finalize();
                         ensure!(&hash[..] <= target.as_slice(), "GPU share mismatch");
                         let last = accepted + 1 == args.shares;
+                        let sent = Instant::now();
+                        panel.stats.audit.best = panel
+                            .stats
+                            .audit
+                            .best
+                            .max(crate::monitor::difficulty(&hash));
                         writeln!(s.get_mut(), "{}", json!({"nonce":nonce,"last":last}))?;
                         let ack = read(&mut s)?;
+                        panel.stats.latency(sent);
                         if ack["accepted"] == "block" {
                             blocks += 1;
                         }
@@ -324,6 +521,10 @@ fn run(
                             rejected += 1;
                             stale += u64::from(ack["rejected"] == "stale");
                         }
+                        panel.stats.good = accepted;
+                        panel.stats.bad = rejected - stale;
+                        panel.stats.stale = stale;
+                        panel.stats.direct_blocks = Some(blocks);
                         println!(
                         "height={} {} accepted={accepted} rejected={rejected} blocks={blocks} {:.2} MH/s",
                         job["height"],

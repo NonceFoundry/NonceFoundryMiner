@@ -6,7 +6,6 @@
     "coin": "QTMC",
     "devices": "all",
     "intensity": "auto",
-    "no_tune": true,
     "temp_stop": 85,
     "temp_resume": 75,
     "failback": 120

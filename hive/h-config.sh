@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 nfm_config() {
-    local atho_mode=PPLNS
+    local atho_mode=PPLNS backup="" cpu_backup="" retries="" pause="" failback="" watchdog="" high="" low=""
     local login="$CUSTOM_TEMPLATE" pool="${CUSTOM_URL:-}" algo="" threads="" selected
     local wallet="${login%%.*}" rig="${WORKER_NAME:-rig}" list=all opt tmp pattern value
     local batch="" backend="" gpu_explicit="" dual="" second="" secondary="" intensity=""
@@ -18,16 +18,23 @@ nfm_config() {
             mode=PPLNS|mode=SOLO) atho_mode=${opt#*=} ;;
             backup=*)
                 value=${opt#*=}
-                [[ $value =~ ^(stratum\+(ssl|tls|tcp)://)?[a-zA-Z0-9.-]+:[0-9]{1,5}$ ]] || { echo "Invalid backup pool" >&2; return 1; }
-                args+=(--backup-pool "$value") ;;
+                [[ -z $backup ]] || return 1
+                backup=$value
+                [[ $value =~ ^(tls://|stratum\+(ssl|tls|tcp)://)?[a-zA-Z0-9.-]+:[0-9]{1,5}$ ]] || { echo "Invalid backup pool" >&2; return 1; }
+                ;;
             retries=*)
                 value=${opt#*=}
                 [[ $value =~ ^(0|[1-9][0-9]?|100)$ ]] || { echo "Expected retries=0..100" >&2; return 1; }
-                args+=(--retries "$value") ;;
+                retries=$value ;;
             retry-pause=*)
                 value=${opt#*=}
                 [[ $value =~ ^[1-9][0-9]{0,2}$ && $value -le 600 ]] || { echo "Expected retry-pause=1..600" >&2; return 1; }
-                args+=(--retry-pause "$value") ;;
+                pause=$value ;;
+            watchdog=*) watchdog=${opt#*=}; [[ $watchdog =~ ^(0|[1-9][0-9]{0,5})$ && ( $watchdog == 0 || $watchdog -ge 30 ) ]] || return 1 ;;
+            failback=*) failback=${opt#*=}; [[ $failback =~ ^(0|[1-9][0-9]{0,5})$ && ( $failback == 0 || $failback -ge 5 ) ]] || return 1 ;;
+            cpu-backup=*) cpu_backup=${opt#*=}; [[ $cpu_backup =~ ^(stratum\+(ssl|tls|tcp)://)?[a-zA-Z0-9.-]+:[0-9]{1,5}$ ]] || return 1 ;;
+            temp-stop=*) high=${opt#*=} ;;
+            temp-resume=*) low=${opt#*=} ;;
             dual=*) dual=${opt#*=} ;;
             cpu-wallet=*) second=${opt#*=} ;;
             cpu-pool=*) secondary=${opt#*=} ;;
@@ -48,30 +55,26 @@ nfm_config() {
         eproof) pattern='^t?ep[0-9a-f]{72}$'; pool=${pool:-stratum+tcp://noncefoundry.online:19441} ;;
         varv) pattern='^big1q[02-9ac-hj-np-z]{38}([02-9ac-hj-np-z]{20})?$'; pool=${pool:-stratum+tcp://noncefoundry.online:19421} ;;
         bi3) pattern='^bi31q[02-9ac-hj-np-z]{38}([02-9ac-hj-np-z]{20})?$'; pool=${pool:-stratum+tcp://noncefoundry.online:19431} ;;
-        *) echo "Unsupported algo=$algo. Use qtmc, eproof, vnm, varv or bi3." >&2; return 1 ;;
+        *) echo "Unsupported algo=$algo. Use atho, qtmc, eproof, vnm, varv or bi3." >&2; return 1 ;;
     esac
     [[ $wallet =~ $pattern ]] || { echo "Expected %WAL%.%WORKER_NAME% with a ${algo^^} address" >&2; return 1; }
     rig=${rig//[^a-zA-Z0-9_-]/_}
     if [[ $algo == atho ]]; then
-        [[ $pool =~ ^tls://[a-zA-Z0-9.-]+:[0-9]{1,5}$ && -z $threads$dual$second$secondary$backend$batch$intensity && ${#args[@]} == 0 ]] || return 1
-        [[ $list != all ]] || list=0
-        [[ $list =~ ^[0-9]+$ ]] || return 1
-        tmp=$(mktemp "$CUSTOM_CONFIG_FILENAME.XXXXXX") || return 1
-        printf '%s\n' "$wallet" "${rig:0:24}" "$pool" "$list" --coin atho --mode "$atho_mode" >"$tmp" && mv -f "$tmp" "$CUSTOM_CONFIG_FILENAME"
-        return $?
+        [[ $pool =~ ^tls://[a-zA-Z0-9.-]+:[0-9]{1,5}$ && -z $batch ]] || return 1
+        [[ -z $backup || $backup == tls://* ]] || return 1
+    else
+        [[ $pool =~ ^(stratum\+(ssl|tls|tcp)://)?[a-zA-Z0-9.-]+:[0-9]{1,5}$ && $backup != tls://* ]] || return 1
+        [[ $algo == vnm || -z $backend$batch ]] || return 1
     fi
-    [[ $pool =~ ^(stratum\+(ssl|tls|tcp)://)?[a-zA-Z0-9.-]+:[0-9]{1,5}$ ]] || { echo "Expected one pool host:port" >&2; return 1; }
-    if [[ $algo == vnm ]]; then
-        [[ -z $threads$dual$second$secondary ]] || return 1
-        [[ $list == all || $list =~ ^(0|[1-9][0-9]?)(,(0|[1-9][0-9]?))*$ ]] || return 1
-        [[ -z $intensity ]] || args+=(--intensity "$intensity")
-        tmp=$(mktemp "$CUSTOM_CONFIG_FILENAME.XXXXXX") || return 1
-        printf '%s\n' "$wallet" "${rig:0:24}" "$pool" "$list" --coin vnm --backend "${backend:-opencl}" --batch "${batch:-65536}" --watchdog 60 "${args[@]}" >"$tmp" && mv -f "$tmp" "$CUSTOM_CONFIG_FILENAME"
-        return $?
+    if [[ $algo == atho || $algo == vnm ]]; then
+        for opt in "${args[@]}"; do
+            case "$opt" in --portable|--no-tune|--retune) return 1 ;; esac
+        done
+        args=(--coin "$algo" "${args[@]}")
+    else
+        args=(-a "$algo" "${args[@]}")
     fi
-    [[ -z $backend$batch ]] || { echo "backend and batch apply to VNM only" >&2; return 1; }
-    args=(-a "$algo" "${args[@]}")
-    if [[ $algo == qtmc || $algo == eproof ]]; then
+    if [[ $algo == qtmc || $algo == eproof || $algo == atho || $algo == vnm ]]; then
         [[ -z $threads || -n $dual ]] || { echo "threads= applies to varv and bi3" >&2; return 1; }
         [[ $list == all || $list =~ ^[0-9]+(,[0-9]+)*$ ]] || return 1
         if [[ $list != all ]]; then
@@ -87,13 +90,17 @@ nfm_config() {
             done
         fi
     else
-        [[ $list == all ]] || { echo "devices= applies to qtmc and eproof only" >&2; return 1; }
+        [[ $list == all ]] || { echo "devices= requires a GPU coin" >&2; return 1; }
         list=cpu
         if [[ -n $threads ]]; then
             [[ $threads =~ ^[1-9][0-9]{0,2}$ && $threads -le 256 ]] || { echo "threads= must be 1 to 256" >&2; return 1; }
             args+=(--threads "$threads")
         fi
     fi
+    if [[ -n $high$low ]]; then
+        [[ $list != cpu && ${high:-85} =~ ^[1-9][0-9]?$ && ${low:-75} =~ ^[1-9][0-9]?$ && ${high:-85} -le 85 && ${low:-75} -lt ${high:-85} ]] || return 1
+    fi
+    [[ -z $backup || ${backup,,} != ${pool,,} ]] || return 1
     if [[ -n $dual ]]; then
         [[ $list != cpu && ${#args[@]} == 2 ]] || { echo "Use a GPU primary and dual options only" >&2; return 1; }
         case "$dual" in
@@ -104,14 +111,38 @@ nfm_config() {
         [[ -z $secondary || $secondary =~ ^(stratum\+(ssl|tls|tcp)://)?[a-zA-Z0-9.-]+:[0-9]{1,5}$ ]] || return 1
         [[ -z $threads || ( $threads =~ ^[1-9][0-9]{0,2}$ && $threads -le 256 ) ]] || return 1
         tmp=$(mktemp "$CUSTOM_CONFIG_FILENAME.XXXXXX") || return 1
-        jq -cn --arg gpu "$algo" --arg cpu "$dual" --arg worker "${rig:0:24}" --arg address "$wallet" --arg second "$second" --arg pool "$pool" --arg secondary "$secondary" --arg devices "$list" --arg intensity "${intensity:-100}" --arg threads "$threads" '
-        {watchdog:90,gpu:{coin:$gpu,address:$address,worker:$worker,pool:$pool,devices:$devices,intensity:$intensity},
-         cpu:({coin:$cpu,address:$second,worker:($worker+"_cpu")}
+        jq -cn --arg gpu "$algo" --arg cpu "$dual" --arg worker "${rig:0:24}" --arg address "$wallet" --arg second "$second" --arg pool "$pool" --arg secondary "$secondary" --arg devices "$list" --arg intensity "${intensity:-100}" --arg threads "$threads" --arg mode "$atho_mode" --arg backend "$backend" --arg batch "$batch" \
+          --arg backup "$backup" --arg cpu_backup "$cpu_backup" --arg retries "$retries" --arg pause "$pause" --arg failback "$failback" \
+          --arg high "$high" --arg low "$low" --argjson watch "${watchdog:-90}" '
+        def recovery($b):
+            (if $b=="" then {} else {backup_pool:$b} end)
+            + (if $retries=="" then {} else {retries:($retries|tonumber)} end)
+            + (if $pause=="" then {} else {retry_pause:($pause|tonumber)} end)
+            + (if $failback=="" then {} else {failback:($failback|tonumber)} end);
+        {watchdog:$watch,gpu:(recovery($backup)
+         + (if $high=="" then {} else {temp_stop:($high|tonumber)} end)
+         + (if $low=="" then {} else {temp_resume:($low|tonumber)} end)
+         + {coin:$gpu,address:$address,worker:$worker,pool:$pool,devices:$devices,intensity:$intensity}
+         + (if $gpu=="atho" then {mode:$mode,backend:(if $backend=="" then "auto" else $backend end)}
+            elif $gpu=="vnm" then {backend:(if $backend=="" then "opencl" else $backend end),batch:(if $batch=="" then 65536 else ($batch|tonumber) end)}
+            else {} end)),
+         cpu:(recovery($cpu_backup) + {coin:$cpu,address:$second,worker:($worker+"_cpu")}
          + (if $secondary=="" then {} else {pool:$secondary} end)
          + (if $threads=="" then {} else {threads:($threads|tonumber)} end))}' >"$tmp" && mv -f "$tmp" "$CUSTOM_CONFIG_FILENAME"
         return $?
     fi
-    [[ -z $second && -z $secondary ]] || return 1
+    [[ -z $second && -z $secondary && -z $cpu_backup ]] || return 1
+    case "$algo" in
+        atho) args+=(--mode "$atho_mode" --backend "${backend:-auto}") ;;
+        vnm) args+=(--backend "${backend:-opencl}" --batch "${batch:-65536}") ;;
+    esac
+    args+=(--watchdog "${watchdog:-60}")
+    [[ -z $backup ]] || args+=(--backup-pool "$backup")
+    [[ -z $retries ]] || args+=(--retries "$retries")
+    [[ -z $pause ]] || args+=(--retry-pause "$pause")
+    [[ -z $failback ]] || args+=(--failback "$failback")
+    [[ -z $high ]] || args+=(--temp-stop "$high")
+    [[ -z $low ]] || args+=(--temp-resume "$low")
     if [[ -n $intensity ]]; then
         [[ $list != cpu ]] || return 1
         args+=(--intensity "$intensity")

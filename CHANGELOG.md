@@ -1,3 +1,10 @@
+# 2.2.0
+
+- ATHO now picks up new blocks faster on pools with live notifications.
+- Run any supported GPU coin alongside VARV or BI3, including on HiveOS.
+- Set separate backup pools for CPU and GPU. Watchdog now detects stalled CPU workers.
+- Benchmark all six coins with one command.
+
 # 2.1.0
 
 - Added Atho mining with TLS and automatic reconnect.

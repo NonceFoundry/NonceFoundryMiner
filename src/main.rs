@@ -236,7 +236,7 @@ impl Stats {
         let efficiency=monitor::efficiency(self.good,self.bad,self.stale);
         let (temp,watts)=self.shared.as_ref().and_then(|a|a.board.as_ref()).map(|b|b.sensors(self.idx)).unwrap_or_default();
         if self.kind=="GPU" && state=="Mining"{control::adjust(temp,rate(1));}
-        control::report(json!({"temp_c":temp,"watts":watts,"idx":self.idx,"kind":self.kind,"coin":self.coin,"state":state,
+        control::report(json!({"pool":self.endpoint,"worker":self.worker,"temp_c":temp,"watts":watts,"idx":self.idx,"kind":self.kind,"coin":self.coin,"state":state,
             "hps":speed,"instant_hps":rate(1),"avg_hps":self.averages,"best_share":self.audit.best,
             "efficiency_pct":efficiency,"blocks_found":blocks,"pool_hps_15m":pool_rate,"fee":self.audit.view(),"fee_policy":self.fee_label(),
             "intensity":if self.kind=="GPU"{Some(control::duty())}else{None},"pool_stats":account,"accepted":self.good,"rejected":self.bad,"stale":self.stale,"pending":waiting,
@@ -725,7 +725,6 @@ enum Engine {
 }
 
 fn coin_by_name(name: &str) -> Option<pool::Coin> {
-    if name.eq_ignore_ascii_case("vnm"){return Some(pool::VNM);}
     pool::COINS
         .iter()
         .find(|c| c.symbol.eq_ignore_ascii_case(name))
@@ -734,17 +733,18 @@ fn coin_by_name(name: &str) -> Option<pool::Coin> {
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
-    let mut cli:Vec<_>=std::env::args().collect();
-    if let Some(i)=cli.windows(2).position(|a|matches!(a[0].as_str(),"--coin"|"-a"|"--algo") && a[1].eq_ignore_ascii_case("atho")){
-        cli.drain(i..i+2);
-        return atho::launch(cli);
-    }
     let mut selection: Option<String> = None;
     let mut endpoint = None;
     let mut backups = Vec::new();
     let mut retries = 1u32;
     let mut pause = 5u64;
     let Some(raw)=control::prepare()? else{return Ok(())};
+    if let Some(i)=raw.windows(2).position(|a|matches!(a[0].as_str(),"--coin"|"-a"|"--algo") && a[1].eq_ignore_ascii_case("atho")){
+        let mut cli=raw;
+        cli.drain(i..i+2);
+        cli.insert(0,"noncefoundryminer --coin atho".into());
+        return atho::launch(cli);
+    }
     if raw.windows(2).any(|a| matches!(a[0].as_str(),"--coin"|"-a"|"--algo") && a[1].eq_ignore_ascii_case("vnm")) {
         return vnm::run(&raw);
     }
@@ -773,16 +773,20 @@ async fn main() -> Result<()> {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--list-coins" => {
-                let coins: Vec<_> = pool::COINS.iter().map(|coin| json!({
-                    "symbol": coin.symbol, "pool": coin.default_pool, "cpu": coin.cpu()
-                })).collect();
-                let coins={let mut list=coins;list.push(json!({"symbol":"atho","pool":"tls://noncefoundry.online:19511","cpu":false,"modes":["PPLNS","SOLO"],"protocol":"atho-nf/1"}));list.push(json!({"symbol":"vnm","pool":pool::VNM.default_pool,"cpu":false,"requires_pool":true}));list};
+                let coins: Vec<_> = pool::COINS.iter().map(|coin| {
+                    let mut row=json!({"symbol":coin.symbol,"pool":coin.default_pool,"cpu":coin.cpu()});
+                    if coin.algo==pool::Algo::Atho {
+                        row["modes"]=json!(["PPLNS","SOLO"]);
+                        row["protocol"]=json!("atho-nf/1");
+                    }
+                    row
+                }).collect();
                 println!("{}", json!({"version": env!("CARGO_PKG_VERSION"), "coins": coins}));
                 return Ok(());
             }
             "--version" | "-V" => {
                 println!(
-                    "NonceFoundry Miner v{} | qtmc, eproof, vnm (GPU), varv, bi3, yespower (CPU) | dev fee {}",
+                    "NonceFoundry Miner v{} | qtmc, eproof, atho, vnm (GPU), varv, bi3, yespower (CPU) | dev fee {}",
                     env!("CARGO_PKG_VERSION"),
                     pool::FEE_POLICY
                 );
@@ -795,7 +799,7 @@ async fn main() -> Result<()> {
                     .to_ascii_lowercase();
                 ensure!(
                     a != "--coin" || coin_by_name(&name).is_some(),
-                    "Unknown coin. Choose QTMC, EPROOF, VARV or BI3"
+                    "Unknown coin. Choose QTMC, ATHO, VNM, EPROOF, VARV or BI3"
                 );
                 ensure!(
                     selection.as_ref().is_none_or(|old| old == &name),
@@ -864,9 +868,10 @@ async fn main() -> Result<()> {
                     Offline  --bench-all SECONDS [--no-tune]\n  \
                     All  --list-coins --test --bench SECONDS --print-time SECONDS --seconds LIMIT --preview\n\
                     Pool recovery  --backup-pool HOST:PORT (repeatable) --retries N (1) --retry-pause SECONDS (5)\n\
-                    Pools: stratum+ssl:// or stratum+tcp://. Without a scheme QTMC uses TLS and the others use TCP.\n\
+                    Pools: stratum+ssl:// or stratum+tcp://. ATHO requires tls://host:port. Bare host:port uses TLS for QTMC and TCP for other coins.\n\
                     Dev fee {}", pool::FEE_POLICY);
-                println!("VNM Groestl GPU | --coin vnm --backend opencl|cuda --devices all --pool HOST:PORT (required for mining)");
+                println!("ATHO GPU | --coin atho --mode PPLNS|SOLO --backend auto|opencl|cuda --devices all|0,2");
+                println!("VNM Groestl GPU | --coin vnm --backend opencl|cuda --devices all --pool HOST:PORT");
                 return Ok(());
             }
             _ => bail!("Unknown option {a}"),
@@ -889,7 +894,7 @@ async fn main() -> Result<()> {
             n.is_none() && r.is_none() && key.is_none(),
             "--param-* options apply to -a yespower only"
         );
-        coin_by_name(algo).context("Supported algorithms: qtmc, eproof, vnm, varv, bi3, yespower")?
+        coin_by_name(algo).context("Supported algorithms: qtmc, eproof, atho, vnm, varv, bi3, yespower")?
     };
     ensure!(
         threads.is_none() || coin.cpu(),
@@ -930,8 +935,7 @@ async fn main() -> Result<()> {
     let mut pools = vec![pool];
     for url in backups {
         let next = pool::Pool::parse_with(&url, coin.tls())?;
-        ensure!(!pools.iter().any(|p| p.host.eq_ignore_ascii_case(&next.host)
-            && p.port == next.port && p.tls == next.tls), "Duplicate pool");
+        ensure!(!pools.iter().any(|p| p.same_endpoint(&next)), "Duplicate pool");
         pools.push(next);
     }
     let pool = &pools[0];
@@ -982,6 +986,7 @@ async fn main() -> Result<()> {
     ensure!(!coin.cpu() || device_spec.is_none(), "GPU selection requires a GPU coin");
     ensure!(!coin.cpu() || intensity.is_none(),"Intensity requires a GPU");
     let built = match coin.algo {
+        pool::Algo::Atho=>anyhow::bail!("Use --coin atho"),
         pool::Algo::Groestl=>anyhow::bail!("Use --coin vnm"),
         pool::Algo::Qtmc | pool::Algo::Eproof => {
             let devices =
@@ -1611,6 +1616,29 @@ mod handshake_tests {
         Ok(())
     }
 
+
+    #[tokio::test]
+    async fn qtmc_probe_requires_authorization() -> Result<()> {
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let pool=pool::Pool::parse_with(&listener.local_addr()?.to_string(),false)?;
+        let server=tokio::spawn(async move {
+            for allowed in [false,true] {
+                let (r,mut w)=listener.accept().await?.0.into_split();
+                let mut lines=FramedRead::new(r,LinesCodec::new());
+                let _=lines.next().await.context("subscribe")??;
+                write_message(&mut w,json!({"id":1,"result":["qtmc/1","00000000",4,"PPLNS"]})).await?;
+                let auth:Value=serde_json::from_str(&lines.next().await.context("login")??)?;
+                assert_eq!(auth["params"][0],"wallet.rig");
+                write_message(&mut w,json!({"id":2,"result":allowed})).await?;
+            }
+            Ok::<_,anyhow::Error>(())
+        });
+        for allowed in [false,true] {
+            assert_eq!(timeout(WAIT,authorize(&pool,true,"wallet.rig",false)).await?.is_ok(),allowed);
+        }
+        server.await??;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn cpu_cycle_delivers_boundary_shares_without_replays() -> Result<()> {

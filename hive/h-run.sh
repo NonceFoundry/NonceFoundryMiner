@@ -13,9 +13,6 @@ rm -f "$QTMC_STATS_DIR"/gpu-*.json "$QTMC_STATS_DIR"/cpu-0.json
 if [[ ${cfg[0]} == "{"* ]]; then
     exec ./noncefoundryminer --config "$CUSTOM_CONFIG_FILENAME" > >(tee -a "$CUSTOM_LOG_BASENAME.log") 2>&1
 fi
-if [[ ${cfg[5]:-} == atho ]]; then
-    exec ./noncefoundryminer --address "${cfg[0]}" --pool "${cfg[2]}" --device "${cfg[3]}" "${cfg[@]:4}" > >(tee -a "$CUSTOM_LOG_BASENAME.log") 2>&1
-fi
 args=(--address "${cfg[0]}" --worker "${cfg[1]}" --pool "${cfg[2]}" "${cfg[@]:4}")
 if [[ ${cfg[3]} != cpu ]]; then
     args+=(--devices "${cfg[3]}")
