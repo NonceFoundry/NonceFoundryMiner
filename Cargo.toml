@@ -1,6 +1,6 @@
 [package]
 name = "noncefoundryminer"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -10,6 +10,7 @@ default = ["dev-fee", "cuda"]
 dev-fee = []
 
 [dependencies]
+clap = {version="4",features=["derive"]}
 groestl = "0.10.1"
 dlopen2 = "0.9"
 opencl3 = "0.12"

@@ -1,3 +1,8 @@
+# 2.1.0
+
+- Added Atho SHA3-384 mining on one OpenCL GPU, with TLS and automatic reconnect.
+- Added PPLNS and SOLO launchers and the ATHO `--until-block` option.
+
 # 2.0.0
 
 - Mine on CPU and GPU together, with separate speeds and share counts.

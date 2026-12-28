@@ -1,6 +1,18 @@
-# NonceFoundry Miner v2.0.0
+# NonceFoundry Miner v2.1.0
 
-**QTMC**, **VNM** and **EPROOF** on AMD & NVIDIA GPUs (OpenCL) · **VARV** and **BI3** on CPU (Yespower) · Windows x64 / Linux x86_64 · **0% dev fee on NonceFoundry, 1% elsewhere** (VNM, EPROOF and unmatched Yespower profiles: 0%)
+**ATHO**, **QTMC**, **VNM** and **EPROOF** on AMD & NVIDIA GPUs (OpenCL) · **VARV** and **BI3** on CPU (Yespower) · Windows x64 / Linux x86_64 · **0% dev fee on NonceFoundry, 1% elsewhere** (ATHO, VNM, EPROOF and unmatched Yespower profiles: 0%)
+
+## Atho GPU mining
+
+Run `start_ATHO` for PPLNS or `start_ATHO_SOLO` for SOLO. Paste your public ATHO address without a worker suffix. The miner uses one OpenCL GPU per process and charges no ATHO dev fee.
+
+```text
+noncefoundryminer --coin ATHO --pool tls://noncefoundry.online:19511 --address YOUR_ATHO_ADDRESS --mode PPLNS --device 0
+```
+
+Use `--mode SOLO` for solo mining. Add `--until-block` to exit after your first accepted block or `--shares 10` for a short test. Remote connections require TLS and the atho-nf/1 protocol. On HiveOS use `coin=atho mode=PPLNS devices=0` with that TLS URL. ATHO runs in standalone mode without the dual mining or HiveOS telemetry features.
+
+[NonceFoundry ATHO](https://noncefoundry.online/atho) charges 1.5% for the last 63 PPLNS shares or 1% for SOLO. Payouts follow 200 confirmations.
 
 Choose a coin with `--coin VARV` or `--coin BI3`. The same option accepts QTMC, VNM and EPROOF. You can also use `-a`: `qtmc`, `eproof`, `varv`, `bi3`, or `yespower` with your own parameters.
 
@@ -91,10 +103,10 @@ You can start the miner from Command Prompt (CMD) or PowerShell. Both run the sa
 
 ### 1. Check the ZIP before extracting it
 
-Download the Windows ZIP from the release. In File Explorer, open the folder containing the ZIP, type `cmd` in the address bar and press Enter. Run this command for **v2.0.0**.
+Download the Windows ZIP from the release. In File Explorer, open the folder containing the ZIP, type `cmd` in the address bar and press Enter. Run this command for **v2.1.0**.
 
 ~~~bat
-certutil -hashfile NonceFoundryMiner-2.0.0-Windows-x64.zip SHA256
+certutil -hashfile NonceFoundryMiner-2.1.0-Windows-x64.zip SHA256
 ~~~
 
 Compare the result with the Windows ZIP entry in SHA256SUMS.txt. Ignore letter case. If the values differ, stop. A match confirms the file matches the release checksum. It does not establish that the software is safe.
@@ -183,7 +195,7 @@ Use `dual=bi3` for BI3 and `cpu-pool=HOST:PORT` to override the secondary pool. 
 
 1. Add your public wallet address for the coin. Create a Flight Sheet and select that wallet.
 2. Set **Pool** to **Configure in miner** and **Miner** to **Custom**. Open **Setup Miner Config**.
-3. Use [the HiveOS archive](https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.0.0/noncefoundryminer-2.0.0-HiveOS.tar.gz) in **Installation URL**.
+3. Use [the HiveOS archive](https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.1.0/noncefoundryminer-2.1.0-HiveOS.tar.gz) in **Installation URL**.
 
 | Field | Value |
 | --- | --- |

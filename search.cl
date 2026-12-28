@@ -42,7 +42,7 @@ inline uint2 xor3(uint2 a,uint2 b,uint2 c) {
 #define FULL_ROUNDS 24
 #endif
 // The share target follows the hashed words.
-#ifdef EPROOF
+#if defined(EPROOF) || defined(ATHO)
 #define TARGET 25
 #else
 #define TARGET 16
@@ -90,7 +90,11 @@ __kernel void search(__constant ulong *p, ulong base, __global uint *hit,
                   __global ulong *digest, uint trace) {
     uint i=get_global_id(0);
     ulong n=base+i; uint2 a[25]={0}, b[25], d[10];
-#ifdef EPROOF
+#ifdef ATHO
+    for(int j=0;j<25;j++) a[j]=as_uint2(p[j]);
+    a[1]^=as_uint2(n<<24);
+    a[2]^=as_uint2(n>>40);
+#elif defined(EPROOF)
     // Sponge state with the second block absorbed. The nonce is big endian
     // and starts at the last byte of lane 4.
     for(int j=0;j<25;j++) a[j]=as_uint2(p[j]);
@@ -160,7 +164,11 @@ a[0]^=as_uint2(rc[r]);}
     a[3]=chi(b[3],b[4],b[0]);
 #endif
     if(trace && i==0) for(int j=0;j<4;j++) digest[j]=as_ulong(a[j]);
+#ifdef ATHO
+    for(int j=0;j<6;j++){
+#else
     for(int j=0;j<4;j++){
+#endif
         ulong v=as_ulong(as_uchar8(a[j]).s76543210);
         if(v>p[TARGET+j])return;
         if(v<p[TARGET+j])break;

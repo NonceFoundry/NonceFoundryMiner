@@ -16,6 +16,13 @@ WALLET=""
 scripts = {}
 for item in info['coins']:
     name = item['symbol'].upper()
+    if name=="ATHO":
+        for mode in ("PPLNS","SOLO"):
+            scripts["ATHO"+("_SOLO" if mode=="SOLO" else "")]=header+f'''printf "Public ATHO address: "
+IFS= read -r WALLET
+exec ./noncefoundryminer --coin ATHO --mode {mode} --pool tls://noncefoundry.online:19511 --address "$WALLET" "$@"
+'''
+        continue
     pool = 'stratum+tcp://noncefoundry.online:19501' if name=='VNM' else item['pool']
     if not re.fullmatch('[A-Z0-9_-]+',name) or name in scripts or name == 'YESPOWER':
         raise ValueError(name)

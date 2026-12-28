@@ -11,4 +11,4 @@ if "$binary" --list-coins | grep -q '"symbol":"vnm"'; then
 fi
 install -m 755 "$binary" hive/h-*.sh "$tmp/noncefoundryminer/"
 install -m 644 hive/h-manifest.conf LICENSE README.md CHANGELOG.md "$tmp/noncefoundryminer/"
-tar -C "$tmp" --owner=0 --group=0 -czf "${2:-noncefoundryminer-2.0.0.tar.gz}" noncefoundryminer
+tar -C "$tmp" --owner=0 --group=0 -czf "${2:-noncefoundryminer-2.1.0.tar.gz}" noncefoundryminer

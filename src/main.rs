@@ -4,6 +4,7 @@ mod cpu;
 mod dashboard;
 mod eproof;
 mod gpu;
+mod atho;
 mod vnm;
 mod multi;
 mod pool;
@@ -733,6 +734,11 @@ fn coin_by_name(name: &str) -> Option<pool::Coin> {
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
+    let mut cli:Vec<_>=std::env::args().collect();
+    if let Some(i)=cli.windows(2).position(|a|matches!(a[0].as_str(),"--coin"|"-a"|"--algo") && a[1].eq_ignore_ascii_case("atho")){
+        cli.drain(i..i+2);
+        return atho::launch(cli);
+    }
     let mut selection: Option<String> = None;
     let mut endpoint = None;
     let mut backups = Vec::new();
@@ -770,7 +776,7 @@ async fn main() -> Result<()> {
                 let coins: Vec<_> = pool::COINS.iter().map(|coin| json!({
                     "symbol": coin.symbol, "pool": coin.default_pool, "cpu": coin.cpu()
                 })).collect();
-                let coins={let mut list=coins;list.push(json!({"symbol":"vnm","pool":pool::VNM.default_pool,"cpu":false,"requires_pool":true}));list};
+                let coins={let mut list=coins;list.push(json!({"symbol":"atho","pool":"tls://noncefoundry.online:19511","cpu":false,"modes":["PPLNS","SOLO"],"protocol":"atho-nf/1"}));list.push(json!({"symbol":"vnm","pool":pool::VNM.default_pool,"cpu":false,"requires_pool":true}));list};
                 println!("{}", json!({"version": env!("CARGO_PKG_VERSION"), "coins": coins}));
                 return Ok(());
             }
@@ -847,6 +853,7 @@ async fn main() -> Result<()> {
                     eproof    EPROOF on AMD / NVIDIA GPU (OpenCL), HTTP pool protocol, no dev fee\n  \
                     varv      VARV Yespower on CPU, Stratum V1\n  bi3       BI3 Yespower on CPU, Stratum V1\n  \
                     yespower  Custom Yespower 1.0 (external pools: 1% via VARV 2048/8 or BI3 2048/32, otherwise 0%): --param-n N --param-r R [--param-key KEY] -o HOST:PORT\n\n\
+                    ATHO --coin ATHO --pool tls://noncefoundry.online:19511 --address ADDRESS --mode PPLNS|SOLO --device 0 [--until-block]\n\
                     GPU  --devices all|0,2 (default all) --device INDEX --list --no-tune --portable\n\
                     CPU  Auto-tune VARV/BI3 at startup and during mining. Override with --threads N, --no-tune or --retune\n\
                     Windows CPU  --huge-pages --cpu-affinity physical|performance|0xMASK\n\

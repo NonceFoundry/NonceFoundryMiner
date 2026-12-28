@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 nfm_config() {
+    local atho_mode=PPLNS
     local login="$CUSTOM_TEMPLATE" pool="${CUSTOM_URL:-}" algo="" threads="" selected
     local wallet="${login%%.*}" rig="${WORKER_NAME:-rig}" list=all opt tmp pattern value
     local batch="" backend="" gpu_explicit="" dual="" second="" secondary="" intensity=""
@@ -14,6 +15,7 @@ nfm_config() {
                 [[ -n $selected && ( -z $algo || $algo == "$selected" ) ]] || { echo "Invalid or conflicting coin"; return 1; }
                 algo=$selected ;;
 
+            mode=PPLNS|mode=SOLO) atho_mode=${opt#*=} ;;
             backup=*)
                 value=${opt#*=}
                 [[ $value =~ ^(stratum\+(ssl|tls|tcp)://)?[a-zA-Z0-9.-]+:[0-9]{1,5}$ ]] || { echo "Invalid backup pool" >&2; return 1; }
@@ -40,6 +42,7 @@ nfm_config() {
     done
     algo=${algo:-qtmc}
     case "$algo" in
+        atho) pattern='^A[a-zA-Z0-9]{52}$'; pool=${pool:-tls://noncefoundry.online:19511} ;;
         vnm) pattern='^[tV][1-9A-HJ-NP-Za-km-z]{32,34}$'; pool=${pool:-stratum+tcp://noncefoundry.online:19501} ;;
         qtmc) pattern='^qtmc1[0-9a-f]{40}$'; pool=${pool:-noncefoundry.online:3443} ;;
         eproof) pattern='^t?ep[0-9a-f]{72}$'; pool=${pool:-stratum+tcp://noncefoundry.online:19441} ;;
@@ -49,6 +52,14 @@ nfm_config() {
     esac
     [[ $wallet =~ $pattern ]] || { echo "Expected %WAL%.%WORKER_NAME% with a ${algo^^} address" >&2; return 1; }
     rig=${rig//[^a-zA-Z0-9_-]/_}
+    if [[ $algo == atho ]]; then
+        [[ $pool =~ ^tls://[a-zA-Z0-9.-]+:[0-9]{1,5}$ && -z $threads$dual$second$secondary$backend$batch$intensity && ${#args[@]} == 0 ]] || return 1
+        [[ $list != all ]] || list=0
+        [[ $list =~ ^[0-9]+$ ]] || return 1
+        tmp=$(mktemp "$CUSTOM_CONFIG_FILENAME.XXXXXX") || return 1
+        printf '%s\n' "$wallet" "${rig:0:24}" "$pool" "$list" --coin atho --mode "$atho_mode" >"$tmp" && mv -f "$tmp" "$CUSTOM_CONFIG_FILENAME"
+        return $?
+    fi
     [[ $pool =~ ^(stratum\+(ssl|tls|tcp)://)?[a-zA-Z0-9.-]+:[0-9]{1,5}$ ]] || { echo "Expected one pool host:port" >&2; return 1; }
     if [[ $algo == vnm ]]; then
         [[ -z $threads$dual$second$secondary ]] || return 1

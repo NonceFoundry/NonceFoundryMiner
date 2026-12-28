@@ -54,6 +54,21 @@ if not defined PARAM_KEY set /p "PARAM_KEY=Personalization string (optional): "
     assets['start_'+coin+'.bat']=bat.replace('\n','\r\n').encode('ascii')
 
 for item in catalog["coins"]:
+    if item["symbol"]=="atho":
+        for mode in ("PPLNS","SOLO"):
+            name="start_ATHO"+("_SOLO" if mode=="SOLO" else "")+".bat"
+            launcher_text=f"""@echo off
+setlocal DisableDelayedExpansion
+cd /d "%~dp0"
+set "WALLET="
+set /p "WALLET=Public ATHO address: "
+if not defined WALLET exit /b 1
+setlocal EnableDelayedExpansion
+".\\noncefoundryminer.exe" --coin ATHO --pool tls://noncefoundry.online:19511 --mode {mode} --address "!WALLET!"
+pause
+"""
+            assets[name]=launcher_text.replace("\n","\r\n").encode("ascii")
+        continue
     if item["symbol"]=="vnm":
         launcher("VNM","stratum+tcp://noncefoundry.online:19501",True)
         assets["start_VNM_SOLO.bat"]=assets["start_VNM.bat"].replace(b"19501",b"19502").replace(b"VNM - GPU",b"VNM SOLO - GPU")
