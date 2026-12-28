@@ -1,0 +1,11 @@
+# 2.0.0
+
+- Mine on CPU and GPU together, with separate speeds and share counts.
+- Added VNM Groestl with OpenCL, CUDA and multi-GPU support. Use start_VNM for PPLNS or start_VNM_SOLO for SOLO.
+- Added EPROOF GPU mining, automatic CPU tuning, GPU intensity controls and temperature limits.
+- Added backup pools, worker restarts and a local stats API.
+- No developer fee on NonceFoundry, VNM or EPROOF. QTMC, VARV and BI3 use 1% on other pools.
+
+Veinium mainnet launches 2 January 2027 at 17:00 UTC. Mining opens once the node is synced. Check https://noncefoundry.online/vnm
+
+VNM CUDA, physical multi-GPU rigs and HiveOS are experimental.

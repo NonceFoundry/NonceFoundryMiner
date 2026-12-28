@@ -1,0 +1,839 @@
+mod check;
+mod console;
+pub(crate) mod scheduler;
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
+    process::{Child, Command, Stdio},
+    sync::{atomic::Ordering, Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+
+const PREFIX: &str = "@nfm-stats ";
+static CHILD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+pub fn report(data: Value) {
+    if *CHILD.get_or_init(|| std::env::var_os("NFM_CHILD").is_some()) {
+        println!("{PREFIX}{data}");
+    }
+}
+
+pub fn intensity(spec: &str, count: usize) -> Result<Vec<u32>> {
+    let mut v = spec
+        .split(',')
+        .map(str::parse)
+        .collect::<Result<Vec<u32>, _>>()?;
+    ensure!(
+        v.iter().all(|n| (1..=100).contains(n)),
+        "Intensity must be 1..100"
+    );
+    if v.len() == 1 {
+        v.resize(count, v[0]);
+    }
+    ensure!(
+        v.len() == count,
+        "Specify one intensity or one per selected card"
+    );
+    Ok(v)
+}
+thread_local! {
+    static DUTY:std::cell::Cell<(u32,f64)>=const{std::cell::Cell::new((100,0.))};
+}
+pub fn set_intensity(n: u32) {
+    DUTY.set((n, 0.));
+}
+#[derive(Clone, Copy)]
+struct Auto {
+    high: u32,
+    at: Instant,
+    sum: f64,
+    samples: u32,
+    previous: Option<(u32, f64)>,
+    hold: u8,
+}
+impl Auto {
+    fn next(&mut self, level: u32, temp: Option<u32>, rate: f64) -> u32 {
+        let next = crate::monitor::adapt(level, temp, self.high);
+        if next < level {
+            self.previous = None;
+            self.hold = 1;
+            return next;
+        }
+        if next == level && temp.is_none() {
+            return level;
+        }
+        if self.hold > 0 {
+            self.hold -= 1;
+            return level;
+        }
+        if let Some((lower, baseline)) = self.previous.take() {
+            if level > lower && rate < baseline * 1.01 {
+                self.hold = 6;
+                return lower;
+            }
+        }
+        if next > level {
+            self.previous = Some((level, rate));
+        }
+        next
+    }
+}
+thread_local! {static AUTO:std::cell::Cell<Option<Auto>>=const{std::cell::Cell::new(None)};}
+thread_local! {static PROFILE:std::cell::RefCell<Option<(std::path::PathBuf,u32)>>=const{std::cell::RefCell::new(None)};}
+pub fn profile(path: Option<std::path::PathBuf>, refresh: bool) {
+    if let Some(path) = path {
+        let saved = if refresh {
+            let _ = std::fs::remove_file(&path);
+            None
+        } else {
+            std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .filter(|v| (10..=100).contains(v))
+        };
+        if let Some(n) = saved {
+            set_intensity(n);
+            println!("Restored GPU intensity {n}%");
+        }
+        PROFILE.set(Some((path, saved.unwrap_or(0))));
+    }
+}
+fn remember(n: u32) {
+    PROFILE.with_borrow_mut(|entry| {
+        if let Some((path, old)) = entry {
+            if *old == n {
+                return;
+            }
+            if let Some(dir) = path.parent() {
+                if std::fs::create_dir_all(dir).is_err() {
+                    return;
+                }
+            }
+            let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+            if std::fs::write(&tmp, n.to_string())
+                .and_then(|_| std::fs::rename(&tmp, &path))
+                .is_ok()
+            {
+                *old = n;
+            }
+        }
+    });
+}
+pub fn automatic(on: bool, hi: u32) {
+    AUTO.set(on.then_some(Auto {
+        high: hi,
+        at: Instant::now(),
+        sum: 0.,
+        samples: 0,
+        previous: None,
+        hold: 0,
+    }));
+}
+pub fn adjust(temp: Option<u32>, rate: f64) {
+    if let Some(mut a) = AUTO.get() {
+        if rate > 0. {
+            a.sum += rate;
+            a.samples += 1;
+        }
+        if a.at.elapsed().as_secs() >= 5 && a.samples >= 4 {
+            let next = a.next(DUTY.get().0, temp, a.sum / a.samples as f64);
+            if temp.is_some()
+                && crate::monitor::ADJUST.load(Ordering::Relaxed) == 0
+                && next <= DUTY.get().0
+            {
+                remember(next);
+            }
+            set_intensity(next);
+            a.sum = 0.;
+            a.samples = 0;
+            a.at = Instant::now();
+        }
+        AUTO.set(Some(a));
+    }
+}
+pub fn duty() -> u32 {
+    (DUTY.get().0 as i32 + crate::monitor::ADJUST.load(Ordering::Relaxed)).clamp(1, 100) as u32
+}
+pub fn throttle(busy: Duration) {
+    let (base, carry) = DUTY.get();
+    let n = duty();
+    if n == 100 {
+        return;
+    }
+    // Credit timer overshoot to the next batch, especially on Windows.
+    let mut idle = carry + busy.as_secs_f64() * (100 - n) as f64 / n as f64;
+    if idle >= 0.0005 {
+        let start = Instant::now();
+        thread::sleep(Duration::from_secs_f64(idle.min(2.)));
+        idle -= start.elapsed().as_secs_f64();
+    }
+    DUTY.set((base, idle.clamp(-0.2, 0.0005)));
+}
+
+type Rows = Arc<Mutex<BTreeMap<String, (Instant, Value)>>>;
+fn api(port: u16, rows: Rows) -> Result<()> {
+    let server = TcpListener::bind(("127.0.0.1", port)).context("Cannot bind local stats API")?;
+    println!("Stats http://127.0.0.1:{port}/stats");
+    thread::spawn(move || {
+        for mut conn in server.incoming().flatten() {
+            let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
+            let _ = conn.set_write_timeout(Some(Duration::from_millis(500)));
+            let mut buf = [0u8; 1024];
+            let mut used = 0;
+            let start = Instant::now();
+            while used < buf.len() && start.elapsed() < Duration::from_secs(1) {
+                use std::io::Read;
+                match conn.read(&mut buf[used..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => used += n,
+                }
+                if buf[..used].windows(4).any(|s| s == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let (status, body) = if buf[..used].starts_with(b"GET /stats HTTP/1.") {
+                let workers: Vec<_> = rows
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .map(|(at, v)| {
+                        let mut item = v.clone();
+                        item["age_s"] = json!(at.elapsed().as_secs());
+                        item
+                    })
+                    .collect();
+                (
+                    "200 OK",
+                    json!({"version":env!("CARGO_PKG_VERSION"),"workers":workers}).to_string(),
+                )
+            } else {
+                ("404 Not Found", "{}".into())
+            };
+            let _=write!(conn,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+        }
+    });
+    Ok(())
+}
+
+#[derive(Default)]
+struct Plan {
+    jobs: Vec<Vec<String>>,
+    api: u16,
+    watch: u64,
+    all: bool,
+    interactive: bool,
+    log: Option<std::path::PathBuf>,
+    log_mb: Option<u64>,
+    pool_stats: bool,
+}
+fn number(v: &Value) -> Result<u64> {
+    v.as_u64().context("Expected positive integer")
+}
+fn config(v: Value) -> Result<Plan> {
+    let mut p = Plan::default();
+    let mut bench = None;
+    for (key, val) in v.as_object().context("Expected config object")? {
+        match key.as_str() {
+            "interactive" => {
+                p.interactive = val.as_bool().context("Expected interactive boolean")?
+            }
+            "pool_stats" => p.pool_stats = val.as_bool().context("Expected pool_stats boolean")?,
+            "log_file" => p.log = Some(val.as_str().context("Log path")?.into()),
+            "log_mb" => p.log_mb = Some(number(val)?),
+            "api_port" => p.api = number(val)?.try_into()?,
+            "watchdog" => p.watch = number(val)?,
+            "bench" => {
+                let n = number(val)?;
+                ensure!(n > 0, "Invalid benchmark duration");
+                bench = Some(n);
+            }
+            "gpu" | "cpu" => {}
+            _ => bail!("Unknown config key {key}"),
+        }
+    }
+    for kind in ["gpu", "cpu"] {
+        let Some(section) = v.get(kind) else { continue };
+        let coin = section["coin"]
+            .as_str()
+            .and_then(crate::coin_by_name)
+            .context("Expected a supported coin")?;
+        ensure!(
+            coin.cpu() == (kind == "cpu"),
+            "Wrong device for {}",
+            coin.name
+        );
+        let mut args = vec!["--coin".into(), coin.symbol.into()];
+        if let Some(n) = bench {
+            args.extend(["--bench".into(), n.to_string()]);
+        } else {
+            let mut address = section["address"]
+                .as_str()
+                .context("Missing public address")?
+                .to_owned();
+            ensure!(!address.trim().is_empty(), "Missing public address");
+            crate::check_login(
+                &coin,
+                &mut address,
+                section["worker"].as_str().unwrap_or(kind),
+            )?;
+        }
+        for (k, x) in section.as_object().unwrap() {
+            match k.as_str() {
+                "coin" => continue,
+                "batch" if coin.symbol=="vnm" => ensure!(matches!(number(x)?,65536|131072|262144),"Invalid batch"),
+                "backend" if coin.symbol=="vnm" => ensure!(matches!(x.as_str(),Some("opencl"|"cuda")),"Expected opencl or cuda"),
+                "pool" | "backup_pool" => {
+                    crate::pool::Pool::parse_with(
+                        x.as_str().context("Expected pool URL")?,
+                        coin.tls(),
+                    )?;
+                }
+                "address" | "worker" => {
+                    ensure!(x.is_string(), "Expected string for {k}");
+                }
+                "threads" if kind == "cpu" => {
+                    ensure!((1..=256).contains(&number(x)?), "Invalid threads")
+                }
+                "devices" if kind == "gpu" => {
+                    ensure!(x.is_string() || x.is_u64(), "Expected GPU list")
+                }
+                "intensity" if kind == "gpu" && x == "auto" => {}
+                "failback" => ensure!(number(x)? == 0 || number(x)? >= 5, "Failback seconds"),
+                "temp_stop" | "temp_resume" | "intensity" if kind == "gpu" => {
+                    let spec = x
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| x.to_string());
+                    intensity(&spec, spec.split(',').count())?;
+                }
+                "seconds" => ensure!(number(x)? > 0, "Invalid seconds"),
+                "print_time" => ensure!((1..=3600).contains(&number(x)?), "Invalid print_time"),
+                "retry_pause" => ensure!((1..=600).contains(&number(x)?), "Invalid retry_pause"),
+                "retries" => ensure!(number(x)? <= 100, "Invalid retries"),
+                "no_tune" | "portable" => {
+                    if x.as_bool().context("Expected boolean")? {
+                        args.push(format!("--{}", k.replace('_', "-")))
+                    }
+                    continue;
+                }
+                _ => bail!("Unknown {kind} option {k}"),
+            }
+            let val = x
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| x.to_string());
+            args.extend([format!("--{}", k.replace('_', "-")), val]);
+        }
+        p.jobs.push(args);
+    }
+    ensure!(!p.jobs.is_empty(), "Config requires cpu or gpu");
+    Ok(p)
+}
+
+struct Finished(Rows, usize);
+impl Drop for Finished {
+    fn drop(&mut self) {
+        let prefix = format!("{}/", self.1);
+        for (k, (_, v)) in self.0.lock().unwrap().iter_mut() {
+            if k.starts_with(&prefix) {
+                v["state"] = json!("Stopped");
+                v["hps"] = json!(0);
+            }
+        }
+    }
+}
+struct Running {
+    child: Child,
+    reader: Option<thread::JoinHandle<()>>,
+}
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(h) = self.reader.take() {
+            let _ = h.join();
+        }
+    }
+}
+#[derive(Clone, Default)]
+struct Channels {
+    senders: console::Sender,
+    log: Arc<Mutex<Option<console::Log>>>,
+    stats: bool,
+    ledger: Arc<crate::multi::Allocator>,
+    isolated: bool,
+}
+fn launch(
+    args: &[String],
+    id: usize,
+    rows: Rows,
+    restarts: u32,
+    channels: Channels,
+) -> Result<Running> {
+    let mut state = channels.senders.lock().unwrap();
+    let isolated = channels.isolated && scheduler::gpu_job(args);
+    let mut child = Command::new(std::env::current_exe()?)
+        .args(args)
+        .env("NFM_CHILD", "1")
+        .env("NFM_ISOLATED", if isolated { "1" } else { "0" })
+        .env("NFM_PAUSED", if state.paused { "1" } else { "0" })
+        .env("NFM_ADJUST", state.adjust.to_string())
+        .env("NFM_POOL_STATS", if channels.stats { "1" } else { "0" })
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let output = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    state.listeners.push(tx.clone());
+    drop(state);
+    let mut pipe = child.stdin.take().unwrap();
+    thread::spawn(move || {
+        for cmd in rx {
+            if writeln!(pipe, "{cmd}").is_err() {
+                break;
+            }
+        }
+    });
+    let log_file = channels.log.clone();
+    let reader = thread::spawn(move || {
+        let mut stalled = BTreeMap::<u64, Instant>::new();
+        for line in BufReader::new(output).lines().map_while(Result::ok) {
+            if isolated && scheduler::dispatch(&line, &channels.ledger, &tx) {
+                continue;
+            }
+            {
+                let mut out = log_file.lock().unwrap();
+                if let Some(log) = out.as_mut() {
+                    if let Err(e) = log.append(&format!("[{}] {line}", id + 1)) {
+                        eprintln!("Log error {e}");
+                        *out = None;
+                    }
+                }
+            }
+            if let Some(data) = line.strip_prefix(PREFIX) {
+                if let Ok(mut v) = serde_json::from_str::<Value>(data) {
+                    if !v.is_object() {
+                        continue;
+                    }
+                    v["restarts"] = json!(restarts);
+                    let gpu = v["idx"].as_u64().unwrap_or_default();
+                    if v["kind"] == "GPU"
+                        && matches!(v["state"].as_str(), Some("Mining" | "Dev fee" | "Bench"))
+                        && v["hps"].as_f64() == Some(0.)
+                    {
+                        let start = stalled.entry(gpu).or_insert_with(Instant::now);
+                        v["zero_s"] = json!(start.elapsed().as_secs());
+                    } else {
+                        stalled.remove(&gpu);
+                    }
+                    rows.lock()
+                        .unwrap()
+                        .insert(format!("{id}/{}", v["idx"]), (Instant::now(), v));
+                }
+            } else {
+                println!("[{}] {line}", id + 1);
+            }
+        }
+    });
+    Ok(Running {
+        child,
+        reader: Some(reader),
+    })
+}
+fn expired(rows: &Rows, id: usize, start: Instant, limit: u64) -> bool {
+    if limit == 0 {
+        return false;
+    }
+    let prefix = format!("{id}/");
+    let guard = rows.lock().unwrap();
+    if guard
+        .iter()
+        .any(|(k, (_, v))| k.starts_with(&prefix) && v["zero_s"].as_u64().unwrap_or(0) >= limit)
+    {
+        return true;
+    }
+    let mut matches = guard.iter().filter(|(k, (_, v))| {
+        k.starts_with(&prefix) && v["state"] != "Failed" && v["state"] != "Stopped"
+    });
+    let Some((_, (first, _))) = matches.next() else {
+        // A terminal report can precede process exit and stream cleanup.
+        // Allow a normal shutdown, but still recover a stuck child.
+        if let Some(last) = guard.iter().filter(|(k, _)| k.starts_with(&prefix))
+            .map(|(_, (at, _))| at).max() {
+            return last.elapsed().as_secs() >= limit;
+        }
+        return start.elapsed().as_secs() >= limit.max(180);
+    };
+    first.elapsed().as_secs() >= limit
+        || matches.any(|(_, (at, _))| at.elapsed().as_secs() >= limit)
+}
+fn run(mut p: Plan) -> Result<()> {
+    for job in &p.jobs {
+        if scheduler::vnm(job) && scheduler::gpu_job(job) && !job.iter().any(|a|a=="--bench"){
+            let get=|key:&str|job.windows(2).find(|a|a[0]==key).map(|a|a[1].as_str());
+            crate::vnm::endpoint(get("--pool").or_else(||get("-o")).context("VNM requires --pool HOST:PORT")?)?;
+            ensure!(get("--address").is_some_and(crate::vnm::valid),"Invalid VNM payout address");
+        }
+    }
+    let isolated = p.watch > 0 && !p.all;
+    if !isolated {
+        let mut jobs=vec![];
+        for args in p.jobs {
+            if scheduler::vnm(&args) && scheduler::gpu_job(&args) {
+                jobs.extend(scheduler::expand(vec![args])?);
+            } else {jobs.push(args)}
+        }
+        p.jobs=jobs;
+    }
+    if isolated {
+        p.jobs = scheduler::expand(p.jobs)?;
+    }
+    ensure!(
+        p.watch == 0 || p.watch >= 30,
+        "Watchdog minimum is 30 seconds"
+    );
+    let stop = crate::stop_signal()?;
+    let rows = Rows::default();
+    if p.api != 0 {
+        api(p.api, rows.clone())?;
+    }
+    let mb = p.log_mb.unwrap_or(5);
+    ensure!((1..=1024).contains(&mb), "Log size must be 1..1024 MB");
+    let channels = Channels {
+        stats: p.pool_stats,
+        isolated,
+        ..Default::default()
+    };
+    if let Some(path) = p.log {
+        *channels.log.lock().unwrap() = Some(console::Log::open(path, mb * 1048576)?);
+    }
+    if p.interactive {
+        console::console(rows.clone(), stop.clone(), channels.senders.clone());
+    }
+    let mut handles = vec![];
+    for (id, args) in p.jobs.into_iter().enumerate() {
+        if p.all {
+            println!("Benchmark {}", args[1].to_uppercase());
+        }
+        let rows = rows.clone();
+        let stop = stop.clone();
+        let watch = p.watch;
+        let channels = channels.clone();
+        let handle = thread::spawn(move || -> Result<()> {
+            let limit = args
+                .windows(2)
+                .find(|p| matches!(p[0].as_str(), "--seconds" | "--bench"))
+                .and_then(|p| p[1].parse::<u64>().ok())
+                .filter(|n| *n > 0);
+            let epoch = Instant::now();
+            for attempt in 0..=3 {
+                if attempt > 0 && limit.is_some_and(|n| epoch.elapsed().as_secs() >= n) {
+                    return Ok(());
+                }
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                rows.lock()
+                    .unwrap()
+                    .retain(|k, _| !k.starts_with(&format!("{id}/")));
+                let _cleanup = Finished(rows.clone(), id);
+                let mut current = args.clone();
+                if attempt > 0 {
+                    if let Some(n) = limit {
+                        if let Some(pos) = current
+                            .iter()
+                            .position(|v| matches!(v.as_str(), "--seconds" | "--bench"))
+                        {
+                            current[pos + 1] = n
+                                .saturating_sub(epoch.elapsed().as_secs())
+                                .max(1)
+                                .to_string();
+                        }
+                    }
+                }
+                let mut proc = launch(&current, id, rows.clone(), attempt, channels.clone())?;
+                let started = Instant::now();
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    if let Some(status) = proc.child.try_wait()? {
+                        if status.success() {
+                            return Ok(());
+                        }
+                        eprintln!("Worker {} exited: {status}", id + 1);
+                        break;
+                    }
+                    if expired(&rows, id, started, watch) {
+                        eprintln!("Worker {} missed heartbeat", id + 1);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(200));
+                }
+                drop(proc);
+                ensure!(watch > 0 && attempt < 3, "Worker {} stopped", id + 1);
+                drop(_cleanup);
+                eprintln!("Watchdog restarting worker {} ({}/3)", id + 1, attempt + 1);
+                thread::sleep(Duration::from_secs(2));
+            }
+            Ok(())
+        });
+        handles.push(handle);
+        if p.all {
+            if let Some(h) = handles.last() {
+                while !h.is_finished() {
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    }
+    let mut failed = false;
+    for h in handles {
+        if let Err(e) = h
+            .join()
+            .map_err(|_| anyhow::anyhow!("Supervisor thread failed"))?
+        {
+            eprintln!("{e}");
+            failed = true;
+        }
+    }
+    ensure!(!failed, "Worker failure");
+    Ok(())
+}
+
+pub fn prepare() -> Result<Option<Vec<String>>> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if *CHILD.get_or_init(|| std::env::var_os("NFM_CHILD").is_some()) {
+        if std::env::var("NFM_ISOLATED").as_deref() == Ok("1") {
+            scheduler::init();
+        }
+        crate::monitor::PAUSED.store(
+            std::env::var("NFM_PAUSED").as_deref() == Ok("1"),
+            Ordering::Relaxed,
+        );
+        crate::monitor::ADJUST.store(
+            std::env::var("NFM_ADJUST")
+                .ok()
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or_default()
+                .clamp(-99, 99),
+            Ordering::Relaxed,
+        );
+        thread::spawn(|| {
+            for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+                if !scheduler::response(&line) {
+                    crate::monitor::command(&line);
+                }
+            }
+            std::process::exit(0);
+        });
+        return Ok(Some(args));
+    }
+    match args.first().map(String::as_str) {
+        Some("--diagnostics") => {
+            ensure!(args.len() == 1, "Use --diagnostics alone");
+            check::diagnostics();
+            return Ok(None);
+        }
+        Some("--check-config") | Some("--config") => {
+            let check_only = args[0] == "--check-config";
+            ensure!(
+                args.len() == 2 || (check_only && args.len() == 1),
+                "Use --config FILE or --check-config [FILE]"
+            );
+            let plan = check::load(std::path::Path::new(
+                args.get(1).map(String::as_str).unwrap_or("config.json"),
+            ))?;
+            if check_only {
+                check::validate(&plan, true)?;
+                println!(
+                    "Configuration OK | {} workers | {} | no mining",
+                    plan.jobs.len(),
+                    if plan.jobs[0].iter().any(|a| a == "--bench") {
+                        "benchmark"
+                    } else {
+                        "pool"
+                    }
+                );
+            } else {
+                run(plan)?;
+            }
+            return Ok(None);
+        }
+        _ => {}
+    }
+    let mut p = Plan::default();
+    let mut rest = vec![];
+    let mut it = args.into_iter();
+    let mut all = None;
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--interactive" => p.interactive = true,
+            "--pool-stats" => p.pool_stats = true,
+            "--log-file" => p.log = Some(it.next().context("Log path")?.into()),
+            "--log-mb" => p.log_mb = Some(it.next().context("Log size")?.parse()?),
+            "--api-port" => p.api = it.next().context("API port")?.parse()?,
+            "--watchdog" => p.watch = it.next().context("Watchdog seconds")?.parse()?,
+            "--bench-all" => {
+                let n = it.next().context("Seconds per coin")?.parse::<u64>()?;
+                ensure!(n > 0, "Invalid duration");
+                all = Some(n);
+            }
+            _ => {
+                let flag = matches!(
+                    a.as_str(),
+                    "--no-tune"
+                        | "--portable"
+                        | "--retune"
+                        | "--list"
+                        | "--test"
+                        | "--preview"
+                        | "--huge-pages"
+                        | "--version"
+                        | "--help"
+                        | "-h"
+                        | "--list-coins"
+                );
+                rest.push(a);
+                if !flag {
+                    if let Some(v) = it.next() {
+                        rest.push(v);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(n) = all {
+        ensure!(
+            rest.iter().all(|s| s == "--no-tune"),
+            "Only --no-tune supported with --bench-all"
+        );
+        p.all = true;
+        for c in crate::pool::COINS {
+            let mut a = vec![
+                "--coin".into(),
+                c.symbol.into(),
+                "--bench".into(),
+                n.to_string(),
+            ];
+            a.extend(rest.clone());
+            p.jobs.push(a);
+        }
+    } else if (scheduler::vnm(&rest) && scheduler::gpu_job(&rest)) || p.watch > 0 || p.api > 0 || p.interactive || p.log.is_some() || p.pool_stats {
+        ensure!(
+            rest.iter().any(|a| matches!(
+                a.as_str(),
+                "--address" | "--bench" | "--test" | "--list" | "--preview"
+            )),
+            "Supervised mining requires --address"
+        );
+        p.jobs.push(rest);
+    } else {
+        return Ok(Some(rest));
+    }
+    run(p)?;
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn intensity_cache_restores_and_resets() {
+        let path = std::env::temp_dir().join(format!("nfm-{}-test.intensity", std::process::id()));
+        profile(Some(path.clone()), true);
+        remember(80);
+        remember(95);
+        set_intensity(100);
+        profile(Some(path.clone()), false);
+        assert_eq!(DUTY.get().0, 95);
+        std::fs::write(&path, "101").unwrap();
+        set_intensity(100);
+        profile(Some(path.clone()), false);
+        assert_eq!(DUTY.get().0, 100);
+        profile(Some(path.clone()), true);
+        assert!(!path.exists());
+        PROFILE.set(None);
+    }
+    #[test]
+    fn intensity_plateau() {
+        automatic(true, 85);
+        let mut a = AUTO.get().unwrap();
+        assert_eq!(a.next(90, Some(50), 100.), 95);
+        assert_eq!(a.next(95, Some(50), 100.3), 90);
+        assert_eq!(a.next(90, Some(84), 120.), 80);
+        automatic(false, 85);
+    }
+    #[test]
+    fn intensity_validation() {
+        assert_eq!(intensity("80", 2).unwrap(), [80, 80]);
+        assert_eq!(intensity("90,40", 2).unwrap(), [90, 40]);
+        for s in ["0", "101", "40,", "20,30,40"] {
+            assert!(intensity(s, 2).is_err());
+        }
+    }
+    #[test]
+    fn safe_config() {
+        assert_eq!(
+            config(json!({"bench":2,"cpu":{"coin":"varv"},"gpu":{"coin":"QTMC"}}))
+                .unwrap()
+                .jobs
+                .len(),
+            2
+        );
+        for v in [
+            json!({"cpu":{"coin":"varv"}}),
+            json!({"bench":0,"gpu":{"coin":"QTMC"}}),
+            json!({"gpu":{"coin":"BI3"},"bench":1}),
+            json!({"gpu":{"coin":"QTMC","intensity":101},"bench":2}),
+            json!({"bench":1,"cpu":{"coin":"BI3","typo":1}}),
+        ] {
+            assert!(config(v).is_err());
+        }
+    }
+    #[test]
+    fn zero_speed_restarts_only_active_gpu() {
+        let rows = Rows::default();
+        let now = Instant::now();
+        rows.lock()
+            .unwrap()
+            .insert("1/0".into(), (now, json!({"state":"Mining","zero_s":30})));
+        assert!(expired(&rows, 1, now, 30));
+        rows.lock()
+            .unwrap()
+            .insert("1/0".into(), (now, json!({"state":"Paused","hps":0})));
+        assert!(!expired(&rows, 1, now, 30));
+    }
+    #[test]
+    fn shutdown_after_long_run_is_not_startup_timeout() {
+        let rows = Rows::default();
+        let now = Instant::now();
+        let start = now - Duration::from_secs(335);
+        assert!(expired(&rows, 0, start, 45));
+        for state in ["Stopped", "Failed"] {
+            rows.lock().unwrap().insert("0/2".into(), (now, json!({"state":state})));
+            assert!(!expired(&rows, 0, start, 45));
+            rows.lock().unwrap().insert("0/2".into(), (now - Duration::from_secs(46), json!({"state":state})));
+            assert!(expired(&rows, 0, start, 45));
+        }
+    }
+    #[test]
+    fn missed_device_heartbeat() {
+        let rows = Rows::default();
+        let now = Instant::now();
+        rows.lock().unwrap().insert(
+            "1/0".into(),
+            (now - Duration::from_secs(31), json!({"state":"Mining"})),
+        );
+        rows.lock()
+            .unwrap()
+            .insert("1/1".into(), (now, json!({"state":"Mining"})));
+        assert!(expired(&rows, 1, now, 30));
+        assert!(!expired(&rows, 0, now, 30));
+        assert!(!expired(&rows, 1, now, 0));
+    }
+}

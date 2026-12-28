@@ -1,0 +1,23 @@
+{
+  "bench": 12,
+  "api_port": 4067,
+  "watchdog": 60,
+  "gpu": {
+    "coin": "QTMC",
+    "devices": "all",
+    "intensity": "auto",
+    "no_tune": true,
+    "temp_stop": 85,
+    "temp_resume": 75,
+    "failback": 120
+  },
+  "cpu": {
+    "coin": "VARV",
+    "threads": 2,
+    "failback": 120
+  },
+  "interactive": true,
+  "pool_stats": false,
+  "log_file": "miner.log",
+  "log_mb": 5
+}

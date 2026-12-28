@@ -103,7 +103,9 @@
 
 #include "yespower.h"
 
+#ifndef NFM_MIX_ONLY
 #include "yespower-platform.c"
+#endif
 
 #if __STDC_VERSION__ >= 199901L
 /* Have restrict */
@@ -136,6 +138,15 @@ typedef union {
 static inline void salsa20_simd_shuffle(const salsa20_blk_t *Bin,
     salsa20_blk_t *Bout)
 {
+#ifdef NFM_MIX_ONLY
+    const __m256i a = _mm256_loadu_si256((const __m256i *)Bin);
+    const __m256i b = _mm256_loadu_si256((const __m256i *)Bin + 1);
+    const __m256i order = _mm256_setr_epi32(0,5,2,7,4,1,6,3);
+    const __m256i x = _mm256_permutevar8x32_epi32(a, order);
+    const __m256i y = _mm256_permutevar8x32_epi32(b, order);
+    _mm256_storeu_si256((__m256i *)Bout, _mm256_blend_epi32(x,y,0x6c));
+    _mm256_storeu_si256((__m256i *)Bout + 1, _mm256_blend_epi32(y,x,0x6c));
+#else
 #define COMBINE(out, in1, in2) \
 	Bout->d[out] = Bin->w[in1 * 2] | ((uint64_t)Bin->w[in2 * 2 + 1] << 32);
 	COMBINE(0, 0, 2)
@@ -147,6 +158,7 @@ static inline void salsa20_simd_shuffle(const salsa20_blk_t *Bin,
 	COMBINE(6, 6, 0)
 	COMBINE(7, 3, 5)
 #undef COMBINE
+#endif
 }
 
 static inline void salsa20_simd_unshuffle(const salsa20_blk_t *Bin,
@@ -599,6 +611,39 @@ typedef struct {
 	PWXFORM_SIMD(X2) \
 	PWXFORM_SIMD(X3)
 
+#ifdef NFM_ZEN3
+/* Only indices and products are independent. Each S-box write must be
+ * visible to subsequent lookups, including within the same round. */
+#define PWX_PREP \
+    uint64_t k0 = EXTRACT64(X0) & Smask2reg; \
+    uint64_t k1 = EXTRACT64(X1) & Smask2reg; \
+    uint64_t k2 = EXTRACT64(X2) & Smask2reg; \
+    uint64_t k3 = EXTRACT64(X3) & Smask2reg; \
+    X0 = _mm_mul_epu32(HI32(X0), X0); \
+    X1 = _mm_mul_epu32(HI32(X1), X1); \
+    X2 = _mm_mul_epu32(HI32(X2), X2); \
+    X3 = _mm_mul_epu32(HI32(X3), X3);
+#define PWX_LOOKUP(X, k) \
+    X = _mm_add_epi64(X, *(__m128i *)(S0 + (uint32_t)(k))); \
+    X = _mm_xor_si128(X, *(__m128i *)(S1 + ((k) >> 32)));
+#define PWX_STORE_PAIR(A, B, ka, kb) \
+    PWX_LOOKUP(A, ka) \
+    *(__m128i *)(S0 + w) = A; \
+    PWX_LOOKUP(B, kb) \
+    *(__m128i *)(S1 + w) = B; \
+    w += 16;
+#define PWXFORM_ROUND_WRITE4 { \
+    PWX_PREP \
+    PWX_STORE_PAIR(X0, X1, k0, k1) \
+    PWX_STORE_PAIR(X2, X3, k2, k3) \
+}
+#define PWXFORM_ROUND_WRITE2 { \
+    PWX_PREP \
+    PWX_STORE_PAIR(X0, X1, k0, k1) \
+    PWX_LOOKUP(X2, k2) \
+    PWX_LOOKUP(X3, k3) \
+}
+#else
 #define PWXFORM_ROUND_WRITE4 \
 	PWXFORM_SIMD_WRITE(X0, S0) \
 	PWXFORM_SIMD_WRITE(X1, S1) \
@@ -614,6 +659,7 @@ typedef struct {
 	PWXFORM_SIMD(X2) \
 	PWXFORM_SIMD(X3)
 
+#endif
 #else /* !defined(__SSE2__) */
 
 #define PWXFORM_SIMD(x0, x1) { \
@@ -919,6 +965,10 @@ static void smix1(uint8_t *B, size_t r, uint32_t N,
 	V_j = &V[j * s];
 	blockmix_xor(Y, V_j, XY, r, ctx);
 
+#if defined(NFM_DIRECT_XY) && _YESPOWER_OPT_C_PASS_ > 1
+	/* smix2 consumes XY directly. S-box initialization still writes B. */
+	if (ctx) return;
+#endif
 	for (i = 0; i < 2 * r; i++) {
 		const salsa20_blk_t *src = &XY[i];
 		salsa20_blk_t *tmp = &XY[s];
@@ -945,6 +995,7 @@ static void smix2(uint8_t *B, size_t r, uint32_t N, uint32_t Nloop,
 	salsa20_blk_t *X = XY, *Y = &XY[s];
 	uint32_t i, j;
 
+#if !defined(NFM_DIRECT_XY) || _YESPOWER_OPT_C_PASS_ == 1
 	for (i = 0; i < 2 * r; i++) {
 		const salsa20_blk_t *src = (salsa20_blk_t *)&B[i * 64];
 		salsa20_blk_t *tmp = Y;
@@ -954,6 +1005,7 @@ static void smix2(uint8_t *B, size_t r, uint32_t N, uint32_t Nloop,
 			tmp->w[k] = le32dec(&src->w[k]);
 		salsa20_simd_shuffle(tmp, dst);
 	}
+#endif
 
 	j = integerify(X, r) & (N - 1);
 
@@ -1031,6 +1083,26 @@ static void smix(uint8_t *B, size_t r, uint32_t N,
 #define smix smix_1_0
 #include "yespower-opt.c"
 #undef smix
+
+#ifdef NFM_MIX_ONLY
+void nfm_mix_avx2(uint8_t *B, size_t r, uint32_t N, salsa20_blk_t *V,
+    salsa20_blk_t *XY, pwxform_ctx_t *ctx)
+{
+    smix_1_0(B, r, N, V, XY, ctx);
+}
+#else
+#ifdef NFM_HAS_AVX2
+extern void nfm_mix_avx2(uint8_t *, size_t, uint32_t, salsa20_blk_t *,
+    salsa20_blk_t *, pwxform_ctx_t *);
+extern void nfm_mix_xy(uint8_t *, size_t, uint32_t, salsa20_blk_t *,
+    salsa20_blk_t *, pwxform_ctx_t *);
+extern int nfm_use_avx2(void);
+extern int nfm_zen3(void);
+extern void nfm_mix_zen3_xy(uint8_t *, size_t, uint32_t, salsa20_blk_t *,
+    salsa20_blk_t *, pwxform_ctx_t *);
+extern void nfm_mix_zen3(uint8_t *, size_t, uint32_t, salsa20_blk_t *,
+    salsa20_blk_t *, pwxform_ctx_t *);
+#endif
 
 /**
  * yespower(local, src, srclen, params, dst):
@@ -1120,7 +1192,19 @@ int yespower(yespower_local_t *local,
 
 		PBKDF2_SHA256(sha256, sizeof(sha256), src, srclen, 1, B, 128);
 		memcpy(sha256, B, sizeof(sha256));
-		smix_1_0(B, r, N, V, XY, &ctx);
+#ifdef NFM_HAS_AVX2
+        if (nfm_use_avx2()) {
+            if (r == 32 && N == 2048 && nfm_zen3())
+                nfm_mix_zen3_xy(B, r, N, V, XY, &ctx);
+            else if (r == 32 && N == 2048)
+                nfm_mix_xy(B, r, N, V, XY, &ctx);
+            else if (r == 8 && N == 2048 && nfm_zen3())
+                nfm_mix_zen3(B, r, N, V, XY, &ctx);
+            else
+                nfm_mix_avx2(B, r, N, V, XY, &ctx);
+        } else
+#endif
+            smix_1_0(B, r, N, V, XY, &ctx);
 		HMAC_SHA256_Buf(B + B_size - 64, 64,
 		    sha256, sizeof(sha256), (uint8_t *)dst);
 	}
@@ -1165,3 +1249,4 @@ int yespower_free_local(yespower_local_t *local)
 	return free_region(local);
 }
 #endif
+#endif /* NFM_MIX_ONLY */

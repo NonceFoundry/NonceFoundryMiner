@@ -5,3 +5,11 @@ __pycache__/
 .env
 .ruff_cache/
 /target/
+
+.env.*
+*.pem
+*.key
+*.zip
+*.tar.gz
+!config.example.json
+*.log.*

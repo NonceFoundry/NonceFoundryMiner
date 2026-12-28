@@ -1,9 +1,20 @@
 fn main() {
     println!("cargo:rerun-if-changed=vendor/yespower");
-    cc::Build::new()
-        .include("vendor/yespower")
-        .files(["vendor/yespower/yespower-opt.c", "vendor/yespower/sha256.c", "vendor/yespower/nfm.c"])
-        .flag_if_supported("/std:c11")
-        .opt_level(3)
+    let mut base = cc::Build::new();
+    base.include("vendor/yespower").flag_if_supported("/std:c11").opt_level(3);
+    let x64 = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "x86_64";
+    if x64 {
+        base.define("NFM_HAS_AVX2", None);
+    }
+    base.files(["vendor/yespower/yespower-opt.c", "vendor/yespower/sha256.c", "vendor/yespower/nfm.c"])
         .compile("nfm_yespower");
+    if x64 {
+        let mut fast = cc::Build::new();
+        let msvc = fast.get_compiler().is_like_msvc();
+        fast.files(["vendor/yespower/mix-avx2.c", "vendor/yespower/mix-xy.c", "vendor/yespower/mix-zen3.c", "vendor/yespower/mix-zen3-xy.c"])
+            .flag_if_supported("/std:c11")
+            .flag(if msvc { "/arch:AVX2" } else { "-mavx2" })
+            .opt_level(3)
+            .compile("nfm_avx2");
+    }
 }

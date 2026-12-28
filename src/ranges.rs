@@ -68,10 +68,11 @@ impl Ranges {
                 self.offset = 0;
             }
         }
-        // Keep one spare range. Avoid a request on the final fee-budget batch.
+        // A fast GPU can finish a quarter range before a high-latency pool replies.
+        // Keep one spare, and never request work beyond the current budget.
         if self.enabled
             && self.template.is_string()
-            && self.offset >= RANGE * 3 / 4
+            && self.offset >= RANGE / 2
             && remaining > RANGE - self.offset
             && self.pending.is_none()
             && self.next.is_none()
@@ -130,6 +131,19 @@ mod tests {
         r.reset(&json!("A"));
         r.offset = RANGE * 3 / 4;
         r
+    }
+    #[test]
+    fn prefetch_at_half_range_respects_budget() -> Result<()> {
+        let mut r = setup();
+        let mut seq = 2;
+        r.offset = RANGE / 2 - 1;
+        assert!(r.prepare(RANGE, &mut seq)?.is_none());
+        r.offset += 1;
+        assert!(r.prepare(RANGE / 2, &mut seq)?.is_none());
+        assert_eq!(r.prepare(RANGE / 2 + 1, &mut seq)?, Some(json!(["A", 1])));
+        assert_eq!(seq, 3);
+        assert!(r.prepare(RANGE, &mut seq)?.is_none());
+        Ok(())
     }
     #[test]
     fn prefetch_and_switch_only_at_boundary() -> Result<()> {

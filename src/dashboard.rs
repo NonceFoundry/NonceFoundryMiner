@@ -64,7 +64,7 @@ fn parse(s: &str, name: &str) -> Option<String> {
         val(6, "%")
     ))
 }
-fn dimensions() -> (usize, usize) {
+pub(crate) fn dimensions() -> (usize, usize) {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::System::Console::*;
@@ -72,6 +72,15 @@ fn dimensions() -> (usize, usize) {
         if GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &mut info) != 0 {
             let w = info.srWindow;
             return ((w.Right - w.Left) as usize, (w.Bottom - w.Top) as usize);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        unsafe extern "C" { fn ioctl(fd: i32, request: usize, ...) -> i32; }
+        let mut size = [0u16; 4];
+        // Linux TIOCGWINSZ writes four unsigned shorts.
+        if unsafe { ioctl(1, 0x5413, size.as_mut_ptr()) } == 0 && size[0] > 1 && size[1] > 1 {
+            return (size[1] as usize - 1, size[0] as usize - 1);
         }
     }
     (96, 24)
@@ -102,11 +111,7 @@ pub fn frame(
     let (scale, unit) = s.unit;
     let avg = s.work as f64 / elapsed / scale;
     let est = s.credited / elapsed / scale;
-    let pct = if s.good + s.bad > 0 {
-        format!("{:.1}%", 100. * s.good as f64 / (s.good + s.bad) as f64)
-    } else {
-        "--".into()
-    };
+    let pct = crate::monitor::percent(crate::monitor::efficiency(s.good,s.bad,s.stale));
     let rule = "─".repeat(w);
     let title = format!(
         "  NonceFoundry Miner v{}   /   {}",
@@ -136,7 +141,7 @@ pub fn frame(
             CYAN,
             format!(
                 "  {:<4}{:<25}{:>10}{:>10}{:>10}{:>11}",
-                s.kind, "DEVICE", "10s", "60s", "3m", format!("AVG {unit}")
+                s.kind, "DEVICE", "1m", "5m", "15m", format!("AVG {unit}")
             ),
         );
         line(
@@ -178,18 +183,21 @@ pub fn frame(
     line(
         if s.bad > 0 { GOLD } else { GREEN },
         format!(
-            "  Accepted {}   Rejected {}   Pending {waiting}   Success {pct}",
-            s.good, s.bad
+            "  Accepted {}   Rejected {}   Stale {}   Pending {waiting}",
+            s.good, s.bad, s.stale
         ),
     );
     line(
         WHITE,
         format!(
-            "  Block {}   Jobs {}   RTT {} ms   Share diff {}",
-            s.block, s.jobs, s.ms, s.diff_text
+            "  Block {}   Jobs {}   RTT {}/{} ms   Share diff {}",
+            s.block, s.jobs, s.ms, s.avg_ms(), s.diff_text
         ),
     );
     line(WHITE, format!("  Pool estimate (session) {est:.2} {unit}"));
+    line(WHITE,format!("  Best Share {:.3e}   Efficiency {pct}",s.audit.best));
+    let account=s.account.view(0.);
+    line(CYAN,format!("  {}",crate::monitor::pool_line(account["blocks_found"].as_u64(),account["hps_15m"].as_f64())));
     line(DIM, rule);
     line(CYAN, "  TIME       SESSION LOG".into());
     let limit = h.saturating_sub(rows.len() + 1).min(10);

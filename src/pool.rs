@@ -8,8 +8,11 @@ use tokio::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Algo {
+    Groestl,
     /// QTMC_POW_V1 on OpenCL GPUs, qtmc/1 protocol.
     Qtmc,
+    /// SHA3-256 on OpenCL GPUs, HTTP work and shares.
+    Eproof,
     /// Yespower 1.0 on CPU threads, Stratum V1.
     Yespower(crate::cpu::Params),
 }
@@ -35,7 +38,7 @@ pub const QTMC: Coin = Coin {
     hrp: None,
     unit: UNIT,
 };
-// CPU hashes are about 10^5 times slower than QTMC GPU hashes. 2^18 keeps the fee period near an hour.
+// Each completed CPU cycle spends 99 units on user work and one on developer work.
 pub const CPU_UNIT: u64 = 1 << 18;
 pub const VARV: Coin = Coin {
     symbol: "varv",
@@ -55,8 +58,29 @@ pub const BI3: Coin = Coin {
     hrp: Some("bi3"),
     unit: CPU_UNIT,
 };
-pub const COINS: [&Coin; 3] = [&QTMC, &VARV, &BI3];
-/// Custom Yespower parameters for another pool. No developer fee and no default pool.
+/// No developer fee until the coin has a developer address.
+pub const EPROOF: Coin = Coin {
+    symbol: "eproof",
+    name: "EPROOF",
+    algo: Algo::Eproof,
+    default_pool: "stratum+tcp://noncefoundry.online:19441",
+    developer_address: None,
+    hrp: None,
+    unit: UNIT,
+};
+pub const VNM: Coin=Coin{symbol:"vnm",name:"VNM",algo:Algo::Groestl,default_pool:"",developer_address:None,hrp:None,unit:UNIT};
+pub const COINS: [&Coin; 4] = [&QTMC, &EPROOF, &VARV, &BI3];
+/// Prefer an exact match, then a known profile with the same memory and work factors.
+pub fn fee_coin(coin: &Coin) -> &Coin {
+    if coin.symbol != "yespower" { return coin; }
+    let Algo::Yespower(params) = coin.algo else { return coin };
+    COINS.iter().copied()
+        .filter(|c| c.developer_address.is_some())
+        .filter(|c| matches!(c.algo, Algo::Yespower(p) if (p.n,p.r)==(params.n,params.r)))
+        .min_by_key(|c| c.algo != coin.algo)
+        .unwrap_or(coin)
+}
+
 pub fn custom_yespower(params: crate::cpu::Params) -> Coin {
     Coin {
         symbol: "yespower",
@@ -72,9 +96,15 @@ impl Coin {
     pub fn cpu(&self) -> bool {
         matches!(self.algo, Algo::Yespower(_))
     }
+    /// Whether a pool address without a scheme means TLS.
+    pub fn tls(&self) -> bool {
+        self.algo == Algo::Qtmc
+    }
     pub fn valid_address(&self, a: &str) -> bool {
         match (self.algo, self.hrp) {
             (Algo::Qtmc, _) => crate::valid(a),
+            (Algo::Groestl, _) => crate::vnm::valid(a),
+            (Algo::Eproof, _) => crate::eproof::valid_address(a),
             (_, Some(hrp)) => segwit_v0(a, hrp),
             // Custom pools: any plain login token without the worker separator.
             _ => (8..=128).contains(&a.len())
@@ -131,23 +161,24 @@ pub const UNIT: u64 = 1 << 33;
 pub const USER: u64 = 99 * UNIT;
 pub const ENABLED: bool = cfg!(feature = "dev-fee");
 pub const FEE_POLICY: &str = if ENABLED {
-    "0% on noncefoundry.online, 1% on other pools"
+    "0% on NonceFoundry, EPROOF, VNM and unmatched Yespower, otherwise 1%"
 } else {
     "0% on all pools"
 };
+#[derive(Clone)]
 pub struct Pool {
     pub host: String,
     pub port: u16,
     pub tls: bool,
 }
-pub trait Transport: AsyncRead + AsyncWrite + Unpin {}
-impl<T: AsyncRead + AsyncWrite + Unpin> Transport for T {}
+pub trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
 impl Pool {
     #[cfg(test)]
     pub fn parse(url: &str) -> Result<Self> {
         Self::parse_with(url, true)
     }
-    /// A URL without a scheme uses TLS for QTMC and plain TCP for Yespower pools.
+    /// A URL without a scheme uses TLS for QTMC and plain TCP for the other coins.
     pub fn parse_with(url: &str, default_tls: bool) -> Result<Self> {
         let (tls, addr) = if let Some(a) = url.strip_prefix("stratum+tcp://") {
             (false, a)
@@ -180,13 +211,16 @@ impl Pool {
             tls,
         })
     }
+    pub fn own(&self)->bool {
+        let host=self.host.to_ascii_lowercase();
+        host==DOMAIN || host.strip_suffix(DOMAIN).is_some_and(|s|s.ends_with('.'))
+    }
     pub fn fee_recipient(&self, coin: &Coin, address: &str) -> Option<&'static str> {
-        let host = self.host.to_ascii_lowercase();
-        if !ENABLED || host == DOMAIN || host.strip_suffix(DOMAIN).is_some_and(|s| s.ends_with('.'))
+        if !ENABLED || self.own()
         {
             return None;
         }
-        coin.developer_address
+        fee_coin(coin).developer_address
             .filter(|&dev| !dev.is_empty() && dev != address)
     }
 
@@ -254,8 +288,47 @@ impl Cycle {
     }
 }
 
+#[derive(Default)]
+pub struct Route {
+    pub index: usize,
+    failures: u32,
+}
+
+impl Route {
+    pub fn reset(&mut self) {
+        self.failures = 0;
+    }
+
+    pub fn failure(&mut self, count: usize, retries: u32, stable: bool) {
+        if stable {
+            self.reset();
+        }
+        if self.failures >= retries {
+            self.index = (self.index + 1) % count;
+            self.reset();
+        } else {
+            self.failures += 1;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn backup_rotation() {
+        let mut r = super::Route::default();
+        for (stable, expected) in [(false,0),(true,0),(false,1),(false,1),(false,2),(false,2),(false,0)] {
+            r.failure(3, 1, stable);
+            assert_eq!(r.index, expected);
+        }
+        r.failure(2, 0, false);
+        assert_eq!(r.index, 1);
+        r.failure(2, 0, false);
+        assert_eq!(r.index, 0);
+        r.failure(1, 0, false);
+        assert_eq!(r.index, 0);
+    }
+
     use super::*;
     #[test]
     fn endpoints() {
@@ -345,10 +418,10 @@ mod tests {
     #[test]
     fn coin_table_and_addresses() {
         for c in COINS {
-            let pool = Pool::parse_with(c.default_pool, !c.cpu()).unwrap();
-            assert_eq!(pool.tls, !c.cpu(), "{}", c.symbol);
+            let pool = Pool::parse_with(c.default_pool, c.tls()).unwrap();
+            assert_eq!(pool.tls, c.tls(), "{}", c.symbol);
             assert!(pool.fee_recipient(c, "user").is_none());
-            assert!(c.valid_address(c.developer_address.unwrap()), "{}", c.symbol);
+            assert!(c.developer_address.is_none_or(|a| c.valid_address(a)), "{}", c.symbol);
         }
         assert!(VARV.valid_address("big1qfj59xc4uzaynr2cef4l8kj5jcqef0vmc4tmkgz"));
         assert!(BI3.valid_address("bi31qehd42s7vgzf2e6lqfvxhh4y2scrx8xykm6mcde"));
@@ -363,7 +436,17 @@ mod tests {
         assert!(!custom.valid_address("bad.login"));
         let pool = Pool::parse_with("example.org:6000", false).unwrap();
         assert!(!pool.tls);
-        assert_eq!(pool.fee_recipient(&custom, "user"), None);
+        assert_eq!(pool.fee_recipient(&custom, "user"), if ENABLED { BI3.developer_address } else { None });
+        for expected in [VARV, BI3] {
+            let Algo::Yespower(p) = expected.algo else { unreachable!() };
+            let own = Pool::parse_with(expected.default_pool, false).unwrap();
+            let custom = custom_yespower(crate::cpu::Params { key: "another chain", ..p });
+            assert_eq!(fee_coin(&custom).algo, expected.algo);
+            assert_eq!(own.fee_recipient(&custom,"user"), None);
+            assert_eq!(pool.fee_recipient(&custom,"user"), if ENABLED { expected.developer_address } else { None });
+            let unknown = custom_yespower(crate::cpu::Params { n: 4096, ..p });
+            assert_eq!(pool.fee_recipient(&unknown,"user"), None);
+        }
         // Other pools pay 1% of CPU work to the coin's NonceFoundry PPLNS address.
         assert_eq!(pool.fee_recipient(&VARV, "user"), ENABLED.then_some(VARV.developer_address.unwrap()));
         let mut c = Cycle::new(CPU_UNIT);

@@ -135,6 +135,7 @@ static const uint32_t Krnd[64] = {
  * SHA256 block compression function.  The 256-bit state is transformed via
  * the 512-bit input block to produce a new state.
  */
+extern int nfm_sha_block(uint32_t *, const uint8_t *);
 static void
 SHA256_Transform(uint32_t state[YESPOWER_ARRAY_QUALS 8],
     const uint8_t block[YESPOWER_ARRAY_QUALS 64],
@@ -142,6 +143,7 @@ SHA256_Transform(uint32_t state[YESPOWER_ARRAY_QUALS 8],
 {
 	int i;
 
+	if (nfm_sha_block(state, block)) return;
 	/* 1. Prepare the first part of the message schedule W. */
 	be32dec_vect(W, block, 8);
 

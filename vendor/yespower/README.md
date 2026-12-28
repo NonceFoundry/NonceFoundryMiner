@@ -2,6 +2,10 @@
 
 Yespower 1.0 proof of work used by NonceFoundry Miner for VARV, BI3 and custom Yespower parameters. `nfm.c` is a small wrapper that keeps one scratch region per mining thread.
 
+Windows builds optionally allocate scratch regions with large pages in `yespower-platform.c`. A zero base size on a non-null allocation identifies a region released with VirtualFree.
+
+On x86-64, `mix-avx2.c` builds a separate SMix implementation with a vectorized input shuffle. SHA-256 compression can use RustCrypto SHA-NI through `nfm_sha_block`. The original software paths remain available.
+
 ## Provenance
 
 | | |
