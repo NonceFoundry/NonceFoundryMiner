@@ -42,6 +42,11 @@ inline uint2 xor3(uint2 a,uint2 b,uint2 c) {
 #define FULL_ROUNDS 24
 #endif
 // The share target follows the hashed words.
+#ifdef ATHO
+#define WORDS 6
+#else
+#define WORDS 4
+#endif
 #if defined(EPROOF) || defined(ATHO)
 #define TARGET 25
 #else
@@ -105,7 +110,11 @@ __kernel void search(__constant ulong *p, ulong base, __global uint *hit,
     a[15].y|=(uint)n<<24;
     a[16]=as_uint2((n>>8)|0x8600000000000000UL);
 #endif
+#ifdef ATHO_SHORT
+    #pragma unroll 4
+#else
     #pragma unroll 24
+#endif
     for(int r=0;r<FULL_ROUNDS;r++){
     first_row(a,b,d);
 b[5]=(amd_bitalign(as_uint2(MIX(3,3)),as_uint2(MIX(3,3)).yx,(uint2)(4)));
@@ -155,20 +164,25 @@ a[23]=chi(b[23],b[24],b[20]);
 a[24]=chi(b[24],b[20],b[21]);
 a[0]^=as_uint2(rc[r]);}
 #ifdef SPLIT_LAST
-    // Only the first four lanes contribute to SHA3-256 output.
+    // Only compute remaining digest words for candidates passing word zero.
     first_row(a,b,d);
     a[0]=chi(b[0],b[1],b[2]) ^ as_uint2(rc[23]);
     if (!trace && as_ulong(as_uchar8(a[0]).s76543210) > p[TARGET]) return;
     a[1]=chi(b[1],b[2],b[3]);
     a[2]=chi(b[2],b[3],b[4]);
-    a[3]=chi(b[3],b[4],b[0]);
-#endif
-    if(trace && i==0) for(int j=0;j<4;j++) digest[j]=as_ulong(a[j]);
 #ifdef ATHO
-    for(int j=0;j<6;j++){
-#else
-    for(int j=0;j<4;j++){
+b[5]=(amd_bitalign(as_uint2(MIX(3,3)),as_uint2(MIX(3,3)).yx,(uint2)(4)));
+b[6]=(amd_bitalign(as_uint2(MIX(9,4)),as_uint2(MIX(9,4)).yx,(uint2)(12)));
+b[7]=(amd_bitalign(as_uint2(MIX(10,0)),as_uint2(MIX(10,0)).yx,(uint2)(29)));
 #endif
+    a[3]=chi(b[3],b[4],b[0]);
+#ifdef ATHO
+    a[4]=chi(b[4],b[0],b[1]);
+    a[5]=chi(b[5],b[6],b[7]);
+#endif
+#endif
+    if(trace && i==0) for(int j=0;j<WORDS;j++) digest[j]=as_ulong(a[j]);
+    for(int j=0;j<WORDS;j++){
         ulong v=as_ulong(as_uchar8(a[j]).s76543210);
         if(v>p[TARGET+j])return;
         if(v<p[TARGET+j])break;

@@ -4,7 +4,7 @@
 
 ## Atho GPU mining
 
-Run `start_ATHO` for PPLNS or `start_ATHO_SOLO` for SOLO. Paste your public ATHO address without a worker suffix. The miner uses one OpenCL GPU per process and charges no ATHO dev fee.
+Run `start_ATHO` for PPLNS or `start_ATHO_SOLO` for SOLO. Paste your public ATHO address without a worker suffix. ATHO uses one GPU per process with no miner fee. NVIDIA uses CUDA when available. Use `--backend opencl` to force OpenCL. Both backends require an OpenCL driver for device detection.
 
 ```text
 noncefoundryminer --coin ATHO --pool tls://noncefoundry.online:19511 --address YOUR_ATHO_ADDRESS --mode PPLNS --device 0

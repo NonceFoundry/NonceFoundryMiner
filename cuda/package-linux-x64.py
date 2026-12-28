@@ -49,7 +49,7 @@ with tarfile.open(dest,'w:gz') as archive:
         entry.mode = mode
         entry.size = len(data)
         archive.addfile(entry,io.BytesIO(data))
-    for file in [exe,src/'libqtcu.so',root/'LICENSE',root/'CHANGELOG.md',root/'README.md',root/'config.example.json']:
+    for file in [exe,src/'libqtcu.so',src/'libathocu.so',root/'LICENSE',root/'CHANGELOG.md',root/'README.md',root/'config.example.json']:
         add(file.name,file.read_bytes(),0o755 if file == exe else 0o644)
     if 'VNM' in scripts:
         add('libvnmcu.so',(src/'libvnmcu.so').read_bytes(),0o644)

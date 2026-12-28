@@ -10,7 +10,7 @@ exe = base / "noncefoundryminer.exe"
 catalog = json.loads(subprocess.check_output([str(exe), "--list-coins"]))
 (root / 'target').mkdir(exist_ok=True)
 dest = root / "target" / f"NonceFoundryMiner-{catalog['version']}-Windows-x64.zip"
-assets = {exe.name: exe.read_bytes(), "qtcu.dll": (base / "qtcu.dll").read_bytes(),
+assets = {"athocu.dll": (base / "athocu.dll").read_bytes(), exe.name: exe.read_bytes(), "qtcu.dll": (base / "qtcu.dll").read_bytes(),
           "LICENSE": (root / "LICENSE").read_bytes()}
 
 

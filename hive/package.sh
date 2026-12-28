@@ -6,6 +6,7 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/noncefoundryminer"
 binary=${1:-target/cuda-rtx-linux/noncefoundryminer}
 install -m 644 "$(dirname "$binary")/libqtcu.so" "$tmp/noncefoundryminer/"
+install -m 644 "$(dirname "$binary")/libathocu.so" "$tmp/noncefoundryminer/"
 if "$binary" --list-coins | grep -q '"symbol":"vnm"'; then
     install -m 644 hive/VNM.md "$(dirname "$binary")/libvnmcu.so" "$tmp/noncefoundryminer/"
 fi
