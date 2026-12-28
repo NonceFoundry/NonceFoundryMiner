@@ -1,0 +1,94 @@
+# Setup and options
+
+## Pool settings
+
+Use `noncefoundry.online` with the port below. Check the [pool page](https://noncefoundry.online/) for network availability and payout terms.
+
+| Coin | PPLNS | SOLO | Connection |
+| --- | ---: | ---: | --- |
+| QTMC | 3443 | 3444 | TLS by default |
+| ATHO | 19511 | 19511 | TLS, select the mode with `--mode PPLNS` or `--mode SOLO` |
+| VNM | 19501 | 19502 | Direct Groestl Stratum |
+| EPROOF | 19441 | 19442 | Eonproof HTTP |
+| VARV | 19421 | 19422 | Yespower Stratum |
+| BI3 | 19431 | 19432 | Yespower Stratum |
+
+For ATHO, use `--pool tls://noncefoundry.online:19511`. Keep the worker name separate from the wallet address. Use up to 24 letters, digits, underscores or hyphens. ATHO and VNM include separate SOLO start files.
+
+For a backup, add `--backup-pool HOST:PORT --retries 1 --retry-pause 5`. The miner checks the primary every 120 seconds. Set `--failback 0` to stay on the backup. ATHO requires TLS for backups too. For other Stratum pools, use `stratum+ssl://` when the server supports TLS.
+
+## Command line
+
+Replace the address and pool in these examples. On Windows, use `.\noncefoundryminer.exe` instead of `./noncefoundryminer`.
+
+```sh
+./noncefoundryminer --coin QTMC --address YOUR_QTMC_ADDRESS --worker rig01 --devices 0,2
+./noncefoundryminer --coin VARV --address YOUR_VARV_ADDRESS --pool noncefoundry.online:19421
+```
+
+| Option | Use |
+| --- | --- |
+| `--list` | Show GPU indices |
+| `--devices 0,2 --intensity 95,80` | Set GPU duty cycles in device order |
+| `--temp-stop 85 --temp-resume 75` | Pause and resume each GPU at these temperatures in °C |
+| `--threads 4` | Use a fixed CPU thread count instead of automatic tuning |
+| `--retune` | Rebuild the CPU tuning profile |
+| `--watchdog 60` | Restart a failed or stalled worker up to three times |
+| `--api-port 4067` | Read local stats at http://127.0.0.1:4067/stats |
+| `--pool-stats` | Request worker and wallet stats from NonceFoundry once a minute |
+| `--interactive` | Press H and Enter for controls |
+| `--help` | List command-line options |
+
+For custom Yespower, use `-a yespower --param-n N --param-r R --param-key KEY --pool HOST:PORT --address LOGIN`. On external pools the 1% developer fee goes to VARV for 2048/8 or BI3 for 2048/32. Other parameter pairs have no developer fee.
+
+## Dual mining
+
+The supplied example runs a 12-second benchmark. For live mining, save a configuration like this as `config.json` and replace both addresses.
+
+```json
+{
+  "watchdog": 60,
+  "gpu": { "coin": "QTMC", "address": "YOUR_QTMC_ADDRESS", "devices": "all" },
+  "cpu": { "coin": "VARV", "address": "YOUR_VARV_ADDRESS", "threads": 4 }
+}
+```
+
+Each section accepts its own `pool` and `backup_pool`. Run `--check-config config.json` to check the settings without mining. Start with `--config config.json`.
+
+## HiveOS
+
+Choose **Custom** in the Flight Sheet and paste the HiveOS archive URL from the [release](https://github.com/NonceFoundry/NonceFoundryMiner/releases/tag/v2.2.0) into **Installation URL**.
+
+| Field | QTMC example |
+| --- | --- |
+| Miner name | `noncefoundryminer` |
+| Hash algorithm | `qtmc` |
+| Wallet and worker template | `%WAL%.%WORKER_NAME%` |
+| Pool URL | `noncefoundry.online:3443` |
+| Pass | `x` |
+| Extra config arguments | `coin=qtmc devices=all` |
+
+For dual mining, append `dual=varv cpu-wallet=YOUR_VARV_ADDRESS threads=4`. Set `backup=` and `cpu-backup=` separately. For ATHO, use `coin=atho mode=PPLNS` and the TLS URL above.
+
+HiveOS and VNM CUDA support are experimental. GPU mining requires the appropriate driver. ATHO uses OpenCL for device detection even with CUDA.
+
+## Offline checks
+
+```sh
+./noncefoundryminer --diagnostics
+./noncefoundryminer --coin BI3 --bench 30
+./noncefoundryminer --bench-all 15 --no-tune
+```
+
+Benchmarks use your hardware without connecting to a pool. Verify downloads against the SHA256 file before running them.
+
+## Build from source
+
+Install stable Rust and the Visual Studio C++ Build Tools on Windows, or GCC, Make and Perl on Linux.
+
+```sh
+cargo test --locked
+cargo build --release --locked
+```
+
+For a build without the developer fee, use `cargo build --release --locked --no-default-features`. For CUDA libraries, install the CUDA toolkit and run `cuda\build-windows.cmd` or `sh cuda/build-linux.sh`.
