@@ -96,6 +96,7 @@ For a build without the developer fee, use `python tools/build_private.py --no-d
 The build script remaps local paths, checks the executable and runs the release tests.
 Use Python 3 on Linux. Bare Cargo commands skip this protection.
 The package scripts check each archive before replacing the output.
+For a new release, change the version in `Cargo.toml` and add a changelog heading. The build and `hive/package.sh` update the HiveOS scripts, links and filenames.
 Run `python tests/release_local.py` on the three packages before publishing checksums.
 To check an individual executable or archive, run `python tools/release_privacy.py FILE`.
 

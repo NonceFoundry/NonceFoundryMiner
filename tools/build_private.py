@@ -4,9 +4,11 @@ import os
 from pathlib import Path
 import subprocess
 from release_privacy import check
+from sync_version import sync
 
 def build(root, features):
     root = Path(root).resolve()
+    sync(root)
     env = os.environ.copy()
     home = Path.home()
     flags = env.get("CARGO_ENCODED_RUSTFLAGS")
