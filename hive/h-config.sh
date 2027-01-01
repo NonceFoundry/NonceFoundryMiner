@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 nfm_config() {
-    local atho_mode=PPLNS backup="" cpu_backup="" retries="" pause="" failback="" watchdog="" high="" low=""
+    local port="" explicit_mode="" atho_mode=PPLNS backup="" cpu_backup="" retries="" pause="" failback="" watchdog="" high="" low=""
     local login="$CUSTOM_TEMPLATE" pool="${CUSTOM_URL:-}" algo="" threads="" selected
     local wallet="${login%%.*}" rig="${WORKER_NAME:-rig}" list=all opt tmp pattern value
     local batch="" backend="" gpu_explicit="" dual="" second="" secondary="" intensity=""
@@ -15,7 +15,7 @@ nfm_config() {
                 [[ -n $selected && ( -z $algo || $algo == "$selected" ) ]] || { echo "Invalid or conflicting coin"; return 1; }
                 algo=$selected ;;
 
-            mode=PPLNS|mode=SOLO) atho_mode=${opt#*=} ;;
+            mode=PPLNS|mode=SOLO) atho_mode=${opt#*=}; explicit_mode=1 ;;
             backup=*)
                 value=${opt#*=}
                 [[ -z $backup ]] || return 1
@@ -62,15 +62,23 @@ nfm_config() {
     esac
     [[ $wallet =~ $pattern ]] || { echo "Expected %WAL%.%WORKER_NAME% with a ${algo^^} address" >&2; return 1; }
     rig=${rig//[^a-zA-Z0-9_-]/_}
+    if [[ -n $explicit_mode && $algo != atho ]]; then
+        case "$algo" in
+            qtmc) port=3443 ;; varv) port=19421 ;; bi3) port=19431 ;;
+            imn) port=19461 ;; vnm) port=19501 ;; eproof) port=19441 ;;
+        esac
+        [[ $atho_mode != SOLO ]] || port=$((port+1))
+        if [[ -z ${CUSTOM_URL:-} ]]; then
+            pool="${pool%:*}:$port"
+        else
+            [[ ${pool#*://} == "noncefoundry.online:$port" ]] || { echo "Pool and mode conflict" >&2; return 1; }
+        fi
+    fi
     if [[ $algo == imn ]]; then
-        [[ $pool =~ ^(stratum\+tcp://)?noncefoundry\.online:1946[12]$ ]] || return 1
-        [[ $atho_mode != SOLO || $pool == *:19462 ]] || return 1
-        [[ -z $dual$threads$backup$backend$batch$watchdog$intensity$high$low$second$secondary$cpu_backup$retries$pause$failback && ${#args[@]} == 0 ]] || return 1
-        [[ $list != all ]] || list=0
-        [[ $list =~ ^[0-9]+$ ]] || return 1
-        tmp=$(mktemp "$CUSTOM_CONFIG_FILENAME.XXXXXX") || return 1
-        printf '%s\n' "$wallet" "${rig:0:24}" "$pool" imn --coin imn --device "$list" >"$tmp" && mv -f "$tmp" "$CUSTOM_CONFIG_FILENAME"
-        return $?
+        [[ $pool =~ ^(stratum\+tcp://)?[a-zA-Z0-9.-]+:[0-9]{1,5}$ ]] || return 1
+        [[ -n $gpu_explicit ]] || list=0
+        [[ -n $intensity ]] || intensity=18
+        [[ $intensity =~ ^(1[0-9]|2[0-4])$ ]] || return 1
     fi
     if [[ $algo == atho ]]; then
         [[ $pool =~ ^tls://[a-zA-Z0-9.-]+:[0-9]{1,5}$ && -z $batch ]] || return 1
@@ -79,7 +87,7 @@ nfm_config() {
         [[ $pool =~ ^(stratum\+(ssl|tls|tcp)://)?[a-zA-Z0-9.-]+:[0-9]{1,5}$ && $backup != tls://* ]] || return 1
         [[ $algo == vnm || -z $backend$batch ]] || return 1
     fi
-    if [[ $algo == atho || $algo == vnm ]]; then
+    if [[ $algo == imn || $algo == atho || $algo == vnm ]]; then
         for opt in "${args[@]}"; do
             case "$opt" in --portable|--no-tune|--retune) return 1 ;; esac
         done
@@ -87,7 +95,7 @@ nfm_config() {
     else
         args=(-a "$algo" "${args[@]}")
     fi
-    if [[ $algo == qtmc || $algo == eproof || $algo == atho || $algo == vnm ]]; then
+    if [[ $algo == imn || $algo == qtmc || $algo == eproof || $algo == atho || $algo == vnm ]]; then
         [[ -z $threads || -n $dual ]] || { echo "threads= applies to varv and bi3" >&2; return 1; }
         [[ $list == all || $list =~ ^[0-9]+(,[0-9]+)*$ ]] || return 1
         if [[ $list != all ]]; then

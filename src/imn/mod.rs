@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 
 type Error = Box<dyn std::error::Error>;
 
+const MAINNET_GENESIS: &str = "3b4ef15fef27f97afb0c321358bcfff9014d5332ccbb0b03fd46d9017ce55841";
 const KERNEL_SOURCE: &str = include_str!("search.cl");
 /// Must match MAX_RESULTS in search.cl
 const MAX_RESULTS: usize = 64;
@@ -51,6 +52,20 @@ struct Args {
     /// Mine through a Stratum bridge or pool instead of a node: its host and port
     #[arg(short, long)]
     stratum: Option<String>,
+    #[arg(long, requires="stratum")]
+    backup_pool: Option<String>,
+    #[arg(long, default_value_t=1, value_parser=clap::value_parser!(u32).range(0..=100))]
+    retries: u32,
+    #[arg(long, default_value_t=5, value_parser=clap::value_parser!(u64).range(1..=600))]
+    retry_pause: u64,
+    #[arg(long, default_value_t=120)]
+    failback: u64,
+    #[arg(long, default_value_t=10, value_parser=clap::value_parser!(u64).range(1..=3600))]
+    print_time: u64,
+    #[arg(long, default_value="85")]
+    temp_stop: String,
+    #[arg(long, default_value="75")]
+    temp_resume: String,
     /// Refuse a Stratum endpoint serving another network.
     #[arg(long, requires = "stratum")]
     expect_genesis: Option<String>,
@@ -96,6 +111,9 @@ struct Args {
     /// Check the card's hashes against the CPU implementation, then measure the hashrate
     #[arg(short, long, default_value_t = false)]
     benchmark: bool,
+    /// Run an offline benchmark for this many seconds.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..), conflicts_with_all=["duration","node","stratum","measure","efficiency_test"])]
+    bench: Option<u64>,
     #[arg(long)]
     efficiency_test: bool,
     /// Measure one profile offline after warmup.
@@ -161,23 +179,60 @@ struct GpuSearcher {
 }
 
 impl GpuSearcher {
-    /// `flat` is the dataset as 32 little-endian words per item.
     fn new(device: &Device, flat: &[u32]) -> Result<Self, Error> {
+        Self::upload(device, flat.len(), |queue, dataset| {
+            // SAFETY: the source covers the entire allocation and the write is blocking.
+            unsafe { queue.enqueue_write_buffer(dataset, CL_BLOCKING, 0, flat, &[])?; }
+            Ok(())
+        })
+    }
+
+    fn from_cache(device: &Device, mut file: std::fs::File, words: usize) -> Result<Self, Error> {
+        Self::upload(device, words, |queue, dataset| {
+            stream_words(&mut file, words, |offset, chunk| {
+                // SAFETY: the offset is in bytes. Blocking writes finish before buffer reuse.
+                unsafe { queue.enqueue_write_buffer(dataset, CL_BLOCKING, offset, chunk, &[])?; }
+                Ok(())
+            })
+        })
+    }
+
+    fn upload(
+        device: &Device,
+        words: usize,
+        fill: impl FnOnce(&CommandQueue, &mut Buffer<cl_uint>) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
         let context = Context::from_device(device)?;
         let queue = CommandQueue::create_default(&context, 0)?;
         // The dataset size is fixed for a network, and a kernel compiled with it as a constant
         // divides by it far faster than one handed it at run time
-        let options = format!("-D DATASET_ITEMS={}u", flat.len() / 32);
-        let program = Program::create_and_build_from_source(&context, KERNEL_SOURCE, &options)
-            .map_err(|log| format!("the OpenCL kernel did not compile:\n{}", log))?;
+        let options = format!("-D DATASET_ITEMS={}u", words / 32);
+        let compile = |flags: &str| Program::create_and_build_from_source(&context, KERNEL_SOURCE, flags);
+        let rdna4 = device.vendor_id().ok() == Some(0x1002)
+            && device.name().is_ok_and(|name| name.trim() == "gfx1201")
+            && words / 32 <= (u32::MAX as usize / 8);
+        let program = if rdna4 {
+            match compile(&format!("{options} -D IMN_RDNA4")) {
+                Ok(program) => {
+                    println!("[+] IMN OpenCL: gfx1201 wave exchange");
+                    Ok(program)
+                }
+                Err(_) => {
+                    eprintln!("IMN wave exchange unavailable, using portable OpenCL");
+                    compile(&options)
+                }
+            }
+        } else {
+            compile(&options)
+        }.map_err(|log| format!("the OpenCL kernel did not compile:\n{}", log))?;
         let kernel = Kernel::create(&program, "search")?;
 
         // SAFETY: each buffer is created with no host pointer and written from a slice of
         // exactly the length it was created with.
         let (dataset, header, target, results) = unsafe {
             let mut dataset =
-                Buffer::<cl_uint>::create(&context, CL_MEM_READ_ONLY, flat.len(), ptr::null_mut())?;
-            queue.enqueue_write_buffer(&mut dataset, CL_BLOCKING, 0, flat, &[])?;
+                Buffer::<cl_uint>::create(&context, CL_MEM_READ_ONLY, words, ptr::null_mut())?;
+            fill(&queue, &mut dataset)?;
             let header = Buffer::<cl_uint>::create(&context, CL_MEM_READ_ONLY, 8, ptr::null_mut())?;
             let target = Buffer::<cl_uint>::create(&context, CL_MEM_READ_ONLY, 8, ptr::null_mut())?;
             let mut results = Buffer::<cl_uint>::create(
@@ -200,7 +255,7 @@ impl GpuSearcher {
             queue,
             kernel,
             dataset,
-            dataset_items: (flat.len() / 32) as cl_uint,
+            dataset_items: (words / 32) as cl_uint,
             header,
             target,
             results,
@@ -323,6 +378,8 @@ pub fn launch(mut cli: Vec<String>) -> anyhow::Result<()> {
         }
     }
     let mut args = Args::parse_from(cli);
+    if args.bench.is_some() { args.benchmark = true; }
+    ensure!(!args.benchmark || (args.stratum.is_none() && args.node.is_none()), "Offline benchmark cannot connect to a pool or node");
     args.eco |= args.profile == Some(crate::power::Profile::Eco);
     if matches!(
         args.profile,
@@ -338,6 +395,7 @@ pub fn launch(mut cli: Vec<String>) -> anyhow::Result<()> {
         (10..=24).contains(&args.intensity),
         "IMN intensity must be in 10..=24"
     );
+    validate_settings(&args)?;
     if let Some(server) = &mut args.stratum {
         if let Some(s) = server.strip_prefix("stratum+tcp://") {
             *server = s.to_string();
@@ -352,6 +410,12 @@ pub fn launch(mut cli: Vec<String>) -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("IMN payout address required"))?;
         if let Some(expected) = validate_login(addr, server)? {
             args.expect_genesis = Some(expected.into());
+        }
+        if let Some(url) = &mut args.backup_pool {
+            *url = url.trim_start_matches("stratum+tcp://").to_owned();
+            if let Some(expected) = validate_login(addr, url)? {
+                args.expect_genesis = Some(expected.into());
+            }
         }
         if let Some(w) = &args.worker {
             ensure!(
@@ -399,14 +463,27 @@ fn run(args: Args) -> Result<(), Error> {
         if args.address.is_none() {
             return Err("--stratum needs --address, the address to be paid".into());
         }
-        // A pool restarts, a connection drops: keep trying instead of leaving the card idle
+        let mut active = server;
+        let mut failures = 0;
         loop {
-            match mine_stratum(device, server, &args, batch) {
+            match mine_stratum(device, active, &args, batch) {
                 Ok(()) => return Ok(()),
+                Err(e) if e.is::<PrimaryReady>() => {
+                    active = server;
+                    failures = 0;
+                    println!("[+] Primary IMN pool available");
+                }
                 Err(e) if args.duration.is_some() => return Err(e),
                 Err(e) => {
-                    eprintln!("[-] {}. Trying again in 15 seconds.", e);
-                    std::thread::sleep(Duration::from_secs(15));
+                    failures += 1;
+                    if let Some(backup) = &args.backup_pool {
+                        if failures > args.retries {
+                            active = if active == server { backup } else { server };
+                            failures = 0;
+                        }
+                    }
+                    eprintln!("[-] {e}. Reconnecting to {active} in {}s.",args.retry_pause);
+                    std::thread::sleep(Duration::from_secs(args.retry_pause));
                 }
             }
         }
@@ -421,7 +498,7 @@ fn run(args: Args) -> Result<(), Error> {
             "dev" => PowParams::dev(),
             other => return Err(format!("unknown --pow-size {}", other).into()),
         };
-        let (mut gpu, pow) = load(device, params, Hash::from_bytes([0x42; 32]), &args)?;
+        let (mut gpu, pow) = load(device, params, Hash::from_hex(MAINNET_GENESIS)?, &args)?;
         if args.measure || args.efficiency_test {
             gpu.set_work(&Hash::from_bytes([1; 32]), &[0; 32])?;
             let levels: &[u32] = if args.eco { &[] } else { &[17, 19, 20] };
@@ -438,7 +515,7 @@ fn run(args: Args) -> Result<(), Error> {
                 |nonce, n| gpu.search_burst(nonce, n).map(|_| ()),
             );
         }
-        return benchmark(&mut gpu, &pow, batch);
+        return benchmark(&mut gpu, &pow, batch, args.bench.unwrap_or(10));
     };
 
     if args.rpc_token.is_some() && node.starts_with("http://") && !is_this_machine(node) {
@@ -530,22 +607,33 @@ fn as_bytes(flat: &[u32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(flat.as_ptr().cast::<u8>(), std::mem::size_of_val(flat)) }
 }
 
-/// Reads a stored dataset, or `None` if there is no usable file.
-fn read_cache(path: &PathBuf, params: PowParams) -> Option<Vec<u32>> {
+const UPLOAD_WORDS: usize = 8 * 1024 * 1024;
+
+fn stream_words(
+    reader: &mut impl Read,
+    words: usize,
+    mut write: impl FnMut(usize, &[u32]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut buffer = vec![0u32; words.min(UPLOAD_WORDS)];
+    for start in (0..words).step_by(UPLOAD_WORDS) {
+        let chunk = &mut buffer[..(words - start).min(UPLOAD_WORDS)];
+        // SAFETY: every byte pattern is a valid u32. The mutable borrow ends before upload.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(chunk.as_mut_ptr().cast::<u8>(), std::mem::size_of_val(chunk))
+        };
+        reader.read_exact(bytes)?;
+        if cfg!(target_endian = "big") {
+            chunk.iter_mut().for_each(|word| *word = u32::from_le(*word));
+        }
+        write(start * 4, chunk)?;
+    }
+    Ok(())
+}
+
+fn open_cache(path: &PathBuf, params: PowParams) -> Option<(std::fs::File, usize)> {
     let words = params.dataset_items as usize * 32;
-    let mut file = std::fs::File::open(path).ok()?;
-    if file.metadata().ok()?.len() != words as u64 * 4 {
-        return None;
-    }
-    let mut flat = vec![0u32; words];
-    // SAFETY: as in `as_bytes`, and every byte pattern is a valid u32
-    let bytes =
-        unsafe { std::slice::from_raw_parts_mut(flat.as_mut_ptr().cast::<u8>(), words * 4) };
-    file.read_exact(bytes).ok()?;
-    if cfg!(target_endian = "big") {
-        flat.iter_mut().for_each(|word| *word = u32::from_le(*word));
-    }
-    Some(flat)
+    let file = std::fs::File::open(path).ok()?;
+    (file.metadata().ok()?.len() == words as u64 * 4).then_some((file, words))
 }
 
 /// Stores a dataset. Written under another name first, so a run that is stopped halfway
@@ -578,8 +666,8 @@ fn load(
 
     if let Some(path) = &cache {
         let started = Instant::now();
-        if let Some(flat) = read_cache(path, params) {
-            let mut gpu = GpuSearcher::new(device, &flat)?;
+        if let Some((file, words)) = open_cache(path, params) {
+            let mut gpu = GpuSearcher::from_cache(device, file, words)?;
             gpu.set_power(args.power);
             match check_against_cpu(&mut gpu, &light) {
                 Ok(()) => {
@@ -675,7 +763,7 @@ fn check_against_cpu(gpu: &mut GpuSearcher, pow: &HallmarkPow) -> Result<(), Err
 }
 
 /// Measures the card's hashrate. `load` has already compared it with the CPU.
-fn benchmark(gpu: &mut GpuSearcher, _pow: &HallmarkPow, batch: usize) -> Result<(), Error> {
+fn benchmark(gpu: &mut GpuSearcher, _pow: &HallmarkPow, batch: usize, seconds: u64) -> Result<(), Error> {
     let header = Hash::from_bytes([0x01; 32]);
     // An unreachable target, so every batch runs in full
     gpu.set_work(&header, &[0u8; 32])?;
@@ -683,7 +771,7 @@ fn benchmark(gpu: &mut GpuSearcher, _pow: &HallmarkPow, batch: usize) -> Result<
     let started = Instant::now();
     let mut hashes = 0u64;
     let mut nonce = 0u64;
-    while started.elapsed() < Duration::from_secs(10) {
+    while started.elapsed() < Duration::from_secs(seconds) {
         gpu.search(nonce, batch)?;
         nonce += batch as u64;
         hashes += batch as u64;
@@ -709,6 +797,10 @@ struct StratumWork {
     accepted: u64,
     rejected: u64,
     disconnected: bool,
+    sent: std::collections::BTreeMap<u64,Instant>,
+    stale: u64,
+    ms: u128,
+    total_ms: u128,
 }
 
 /// Longest message accepted from a Stratum server. Its replies and jobs are a few hundred
@@ -733,7 +825,29 @@ fn read_stratum_line(reader: &mut impl BufRead) -> Result<Value, Error> {
     Ok(serde_json::from_str(&line)?)
 }
 
-/// Mines through a Stratum bridge or pool (see docs/STRATUM.md).
+#[derive(Debug)]
+struct PrimaryReady;
+impl std::fmt::Display for PrimaryReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {f.write_str("IMN primary available")}
+}
+impl std::error::Error for PrimaryReady {}
+
+// A TCP accept alone does not establish that the primary is serving this network.
+fn probe(server: &str, genesis: &str) -> Result<bool, Error> {
+    use std::net::ToSocketAddrs;
+    let addr = server.to_socket_addrs()?.next().ok_or("Missing pool address")?;
+    let timeout = Duration::from_secs(4);
+    let mut socket = TcpStream::connect_timeout(&addr,timeout)?;
+    socket.set_read_timeout(Some(timeout))?;
+    socket.set_write_timeout(Some(timeout))?;
+    writeln!(socket,"{}",json!({"id":1,"method":"mining.subscribe","params":[crate::AGENT]}))?;
+    let reply=read_stratum_line(&mut BufReader::new(socket))?;
+    Ok(reply["id"]==1 && reply["error"].is_null() &&
+        reply["result"][1].as_str().is_some_and(|v|u16::from_str_radix(v,16).is_ok()) &&
+        reply["result"][3]["genesis_hash"]==genesis)
+}
+
+
 fn mine_stratum(device: &Device, server: &str, args: &Args, batch: usize) -> Result<(), Error> {
     let address = args
         .address
@@ -742,9 +856,15 @@ fn mine_stratum(device: &Device, server: &str, args: &Args, batch: usize) -> Res
     let stream = TcpStream::connect(server)
         .map_err(|e| format!("could not connect to {}: {}", server, e))?;
     stream.set_nodelay(true)?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     // A pool sends new work every few seconds; one silent this long is gone, so reconnect
     // rather than hash stale work
     stream.set_read_timeout(Some(STRATUM_SILENCE))?;
+    struct Session(TcpStream);
+    impl Drop for Session {
+        fn drop(&mut self) { let _ = self.0.shutdown(std::net::Shutdown::Both); }
+    }
+    let _session = Session(stream.try_clone()?);
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
     let mut send = |message: Value| -> Result<(), Error> {
@@ -834,9 +954,16 @@ fn mine_stratum(device: &Device, server: &str, args: &Args, batch: usize) -> Res
                             return;
                         }
                         Some(id) if id > 2 => {
+                            let Some(at) = work.sent.remove(&id) else { continue };
+                            work.ms = at.elapsed().as_millis();
+                            work.total_ms += work.ms;
                             if message["result"].as_bool() == Some(true) {
                                 work.accepted += 1;
                             } else {
+                                if message["error"][0].as_i64() == Some(21) ||
+                                    message["error"][1].as_str().is_some_and(|s|s.to_ascii_lowercase().contains("stale")) {
+                                    work.stale += 1;
+                                }
                                 work.rejected += 1;
                                 if work.rejected <= 3 {
                                     eprintln!(
@@ -854,12 +981,33 @@ fn mine_stratum(device: &Device, server: &str, args: &Args, batch: usize) -> Res
         });
     }
 
+    let pool = crate::pool::Pool::parse_with(server, false)?;
+    let name = device.name()?;
+    let bus = crate::gpu::bus(device);
+    let id = args.device;
+    let mode = match pool.port { 19461 => "pplns", 19462 => "solo", _ => "custom" };
+    let board = crate::rig::Board::new(
+        vec![(id, name.clone(), bus, device.vendor_id()? == 0x10de)],
+        format!("IMN / {}",mode.to_uppercase()), crate::colors(), args.print_time,
+    );
+    let limit = crate::monitor::limits(&args.temp_stop,&args.temp_resume,1)?[0];
+    board.thresholds(&[(id,limit)].into_iter().collect());
+    board.monitor();
+    let wallet = address.split('.').next().unwrap_or(address);
+    let mut stats = crate::Stats::new(&name, args.worker.as_deref().unwrap_or("gpu"), id, &pool, &crate::pool::IMN, wallet);
+    stats.bus = bus;
+    stats.account.address = wallet.into();
+    stats.account.select(pool.own() && std::env::var("NFM_POOL_STATS").as_deref()==Ok("1"),mode);
+    stats.shared = Some(Arc::new(crate::multi::Allocator::with_board(board.clone())));
+    stats.print_every = Duration::from_secs(args.print_time);
+    let reconnect = crate::monitor::RECONNECT.load(std::sync::atomic::Ordering::Relaxed);
     let started = Instant::now();
-    let mut last_report = Instant::now();
     let mut hashes: u64 = 0;
     let mut next_id: u64 = 3;
     // This connection's nonces all start with the extranonce; the rest counts up
     let mut counter: u64 = rand::random::<u64>() & 0x0000_ffff_ffff_ffff;
+    let mut last_probe = Instant::now();
+    let mut probe_task: Option<std::thread::JoinHandle<bool>> = None;
     let mut loaded_version = 0;
     let mut current: Option<(String, Hash, [u8; 32])> = None;
     loop {
@@ -875,31 +1023,35 @@ fn mine_stratum(device: &Device, server: &str, args: &Args, batch: usize) -> Res
                     current = Some((work.job_id.clone(), pre_pow_hash, target));
                 }
             }
-            if last_report.elapsed() > Duration::from_secs(10) {
-                println!(
-                    "[*] {:.2} MH/s | shares accepted {} rejected {}",
-                    hashes as f64 / started.elapsed().as_secs_f64() / 1e6,
-                    work.accepted,
-                    work.rejected
-                );
-                let power = crate::power::status(80);
-                crate::control::report(
-                    json!({"idx":args.device,"kind":"GPU","coin":"IMN","power_status":power,"state":"Mining","hps":hashes as f64/started.elapsed().as_secs_f64(),"accepted":work.accepted,"rejected":work.rejected}),
-                );
-                #[cfg(target_os = "linux")]
-                if let Some(dir) = std::env::var_os("QTMC_STATS_DIR") {
-                    let path = std::path::PathBuf::from(dir).join(format!("gpu-{}.json", args.device));
-                    let tmp = path.with_extension("tmp");
-                    let speed = hashes as f64 / started.elapsed().as_secs_f64();
-                    let data = json!({"idx":args.device,"kind":"GPU","algo":"imn","mhs":speed/1e6,
-                        "up":started.elapsed().as_secs(),"good":work.accepted,"bad":work.rejected});
-                    if let Err(e) = std::fs::write(&tmp, data.to_string()).and_then(|_| std::fs::rename(tmp, path)) {
-                        eprintln!("Stats write failed: {e}");
-                    }
-                }
-                last_report = Instant::now();
+            stats.good = work.accepted;
+            stats.stale = work.stale;
+            stats.bad = work.rejected - work.stale;
+            stats.ms = work.ms;
+            stats.total_ms = work.total_ms;
+            stats.jobs = loaded_version;
+        }
+        if args.duration.is_none() && args.failback > 0 && args.stratum.as_deref()!=Some(server) {
+            if probe_task.as_ref().is_some_and(|t|t.is_finished()) {
+                if probe_task.take().unwrap().join().unwrap_or(false) {return Err(Box::new(PrimaryReady));}
+            }
+            if probe_task.is_none() && last_probe.elapsed().as_secs()>=args.failback {
+                last_probe=Instant::now();
+                let primary=args.stratum.clone().unwrap();
+                let network=genesis.to_hex();
+                probe_task=Some(std::thread::spawn(move || probe(&primary,&network).unwrap_or(false)));
             }
         }
+        if reconnect != crate::monitor::RECONNECT.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = writer.shutdown(std::net::Shutdown::Both);
+            return Err("Manual reconnect".into());
+        }
+        let paused = board.pause(id);
+        stats.work = hashes;
+        stats.imn_power = gpu.duty;
+        let pending = (next_id - 3).saturating_sub(stats.good + stats.bad + stats.stale);
+        if pending >= 1024 {return Err("Too many unanswered shares".into());}
+        stats.show(&name, pending as usize, paused.unwrap_or(if current.is_some() {"Mining"} else {"Waiting"}));
+        board.tick(false);
         if args
             .duration
             .is_some_and(|seconds| started.elapsed() >= Duration::from_secs(seconds))
@@ -922,6 +1074,12 @@ fn mine_stratum(device: &Device, server: &str, args: &Args, batch: usize) -> Res
             );
             return Ok(());
         }
+        if paused.is_some() {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        let adjust = crate::monitor::ADJUST.load(std::sync::atomic::Ordering::Relaxed);
+        gpu.set_power((i32::from(args.power) + adjust).clamp(10,100) as u8);
         let Some((job_id, pre_pow_hash, target)) = &current else {
             std::thread::sleep(Duration::from_millis(50));
             continue;
@@ -934,10 +1092,13 @@ fn mine_stratum(device: &Device, server: &str, args: &Args, batch: usize) -> Res
         // Private devnet can solve multiple blocks per batch. Only send one per tip.
         let dev = params.light_cache_items == PowParams::dev().light_cache_items;
         for nonce in candidates {
-            if pow.calculate_hash(pre_pow_hash, nonce).0 > *target {
+            let digest = pow.calculate_hash(pre_pow_hash, nonce).0;
+            if digest > *target {
                 eprintln!("[-] The card reported nonce {} but the CPU rejects it; check the card and driver", nonce);
                 continue;
             }
+            stats.audit.best = stats.audit.best.max(crate::monitor::difficulty(&digest));
+            work.lock().unwrap().sent.insert(next_id, Instant::now());
             send(
                 json!({ "id": next_id, "method": "mining.submit", "params": [address, job_id, format!("{:016x}", nonce)] }),
             )?;
@@ -1103,7 +1264,26 @@ mod tests {
     }
 }
 
-pub fn config_args(section: &Value) -> anyhow::Result<Vec<String>> {
+#[cfg(test)]
+fn config_args(section: &Value) -> anyhow::Result<Vec<String>> {
+    config_args_for(section, None)
+}
+
+pub fn eligible_devices() -> anyhow::Result<Vec<usize>> {
+    let devices = gpu_devices().map_err(|e| anyhow::anyhow!("OpenCL: {e}"))?;
+    let ids: Vec<_> = devices.iter().enumerate().filter(|(_,device)| {
+        matches!(device.vendor_id(), Ok(0x1002 | 0x10de)) &&
+            device.global_mem_size().unwrap_or_default() >= PowParams::mainnet().dataset_items as u64 * 128
+    }).map(|(i,_)|i).collect();
+    anyhow::ensure!(!ids.is_empty(), "No compatible AMD or NVIDIA GPU for IMN");
+    Ok(ids)
+}
+
+pub fn device_count() -> anyhow::Result<usize> {
+    Ok(gpu_devices().map_err(|e| anyhow::anyhow!("OpenCL: {e}"))?.len())
+}
+
+pub fn config_args_for(section: &Value, bench: Option<u64>) -> anyhow::Result<Vec<String>> {
     use anyhow::{ensure, Context};
     let mut args = vec!["--coin".into(), "imn".into()];
     for (k, v) in section.as_object().context("Expected IMN object")? {
@@ -1117,6 +1297,16 @@ pub fn config_args(section: &Value) -> anyhow::Result<Vec<String>> {
                     | "pool"
                     | "worker"
                     | "device"
+                    | "devices"
+                    | "seconds"
+                    | "power"
+                    | "backup_pool"
+                    | "retries"
+                    | "retry_pause"
+                    | "failback"
+                    | "temp_stop"
+                    | "temp_resume"
+                    | "print_time"
                     | "intensity"
                     | "expect_genesis"
                     | "profile"
@@ -1133,13 +1323,22 @@ pub fn config_args(section: &Value) -> anyhow::Result<Vec<String>> {
         };
         args.extend([format!("--{}", k.replace('_', "-")), val]);
     }
+    ensure!(section.get("device").is_none() || section.get("devices").is_none(), "Specify GPU selection only once");
+    if let Some(n) = bench { args.extend(["--bench".into(),n.to_string()]); }
     let mut check = args[1..].to_vec();
+    if let Some(i) = check.iter().position(|a|a=="--devices") {
+        crate::multi::select(&check[i+1],256)?;
+        check.drain(i..i+2);
+    }
     for flag in check.iter_mut().skip(1).step_by(2) {
         if flag == "--pool" {
             *flag = "--stratum".into();
         }
     }
     let parsed = Args::try_parse_from(check)?;
+    validate_settings(&parsed)?;
+    ensure!((10..=24).contains(&parsed.intensity), "Invalid intensity");
+    if bench.is_some() { return Ok(args); }
     let addr = parsed.address.context("IMN address required")?;
 
     let server = parsed.stratum.context("IMN pool required")?;
@@ -1177,6 +1376,25 @@ pub fn check_device(i: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn validate_settings(args: &Args) -> anyhow::Result<()> {
+    use anyhow::ensure;
+    ensure!(args.failback == 0 || args.failback >= 5, "Failback must be 0 or at least 5 seconds");
+    crate::monitor::limits(&args.temp_stop,&args.temp_resume,1)?;
+    if let Some(url) = &args.stratum {
+        let primary = crate::pool::Pool::parse_with(url,false)?;
+        ensure!(!primary.tls,"IMN requires TCP");
+        if let Some(backup) = &args.backup_pool {
+            let other = crate::pool::Pool::parse_with(backup,false)?;
+            ensure!(!other.tls && !primary.same_endpoint(&other),"Expected a different IMN TCP backup");
+            ensure!(!(primary.own() && other.own() && primary.port!=other.port),"Backup changes payout mode");
+            if let Some(addr) = &args.address {
+                validate_login(addr,backup.strip_prefix("stratum+tcp://").unwrap_or(backup))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_login(addr: &str, server: &str) -> anyhow::Result<Option<&'static str>> {
     use anyhow::ensure;
     use imoney_core::{Address, AddressType};
@@ -1198,7 +1416,7 @@ fn validate_login(addr: &str, server: &str) -> anyhow::Result<Option<&'static st
                 addr.starts_with("imn:") && matches!(port, "19461" | "19462"),
                 "Invalid IMN mainnet address or port"
             );
-            let expected = "3b4ef15fef27f97afb0c321358bcfff9014d5332ccbb0b03fd46d9017ce55841";
+            let expected = MAINNET_GENESIS;
             return Ok(Some(expected));
         }
     }
@@ -1220,5 +1438,27 @@ mod login_tests {
             let job = json!({"coin":"IMN","address":a,"worker":"test_1","pool":"127.0.0.1:19461","device":0});
             assert_eq!(config_args(&job).is_ok(), kind != AddressType::ScriptHash);
         }
+    }
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+    #[test]
+    fn upload_tail_and_offsets() {
+        let mut input = std::io::repeat(0).take((UPLOAD_WORDS * 4) as u64)
+            .chain(std::io::Cursor::new([1, 2, 3, 4]));
+        let mut sizes = Vec::new();
+        stream_words(&mut input, UPLOAD_WORDS + 1, |offset, data| {
+            sizes.push((offset, data.len(), data[0]));
+            Ok(())
+        }).unwrap();
+        assert_eq!(sizes, [(0, UPLOAD_WORDS, 0), (UPLOAD_WORDS * 4, 1, 0x04030201)]);
+    }
+
+    #[test]
+    fn truncated_input_is_not_uploaded() {
+        let mut input = &b"abc"[..];
+        assert!(stream_words(&mut input, 1, |_, _| panic!("partial data")).is_err());
     }
 }

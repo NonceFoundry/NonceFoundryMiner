@@ -24,7 +24,7 @@ for item in info['coins']:
 printf "Worker name [$WORKER]: "
 IFS= read -r RIG
 [ -n "$WALLET" ] || exit 1
-exec ./noncefoundryminer --coin IMN --worker "${{RIG:-$WORKER}}" --pool noncefoundry.online:{19462 if mode=="SOLO" else 19461} --address "$WALLET" "$@"
+exec ./noncefoundryminer --coin IMN --watchdog 60 --worker "${{RIG:-$WORKER}}" --pool noncefoundry.online:{19462 if mode=="SOLO" else 19461} --address "$WALLET" "$@"
 '''
         continue
     if name=="ATHO":
@@ -49,6 +49,8 @@ exec ./noncefoundryminer --coin ATHO --watchdog 60 --worker "${{RIG:-$WORKER}}" 
         prompt='echo "Veinium mainnet launches 2 January 2027 at 17:00 UTC. Mining opens once the node is synced. Check https://noncefoundry.online/vnm"\necho "Pool $POOL"\nif [ -z "$POOL" ]; then printf "VNM Stratum host:port: "; IFS= read -r POOL; fi\n[ -n "$POOL" ] || exit 1\nif [ -z "$WALLET" ]; then printf "Public VNM address: "; IFS= read -r WALLET; fi\n'
         scripts[name]=scripts[name].replace('exec ./',prompt+'[ -n "$WALLET" ] || exit 1\nexec ./')
         scripts['VNM_SOLO']=scripts[name].replace('19501','19502')
+    if name!="VNM":
+        scripts[name+"_SOLO"]=scripts[name].replace(pool,item["solo_pool"])
 scripts['YESPOWER'] = header + '''printf 'Pool host:port: '
 IFS= read -r pool
 printf 'Yespower N: '

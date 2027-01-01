@@ -6,6 +6,7 @@ Use `noncefoundry.online` with the port below. Check the [pool page](https://non
 
 | Coin | PPLNS | SOLO | Connection |
 | --- | ---: | ---: | --- |
+| IMN | 19461 | 19462 | Hallmark Stratum TCP |
 | QTMC | 3443 | 3444 | TLS by default |
 | ATHO | 19511 | 19511 | TLS, select the mode with `--mode PPLNS` or `--mode SOLO` |
 | VNM | 19501 | 19502 | Direct Groestl Stratum |
@@ -13,7 +14,7 @@ Use `noncefoundry.online` with the port below. Check the [pool page](https://non
 | VARV | 19421 | 19422 | Yespower Stratum |
 | BI3 | 19431 | 19432 | Yespower Stratum |
 
-For ATHO, use `--pool tls://noncefoundry.online:19511`. Keep the worker name separate from the wallet address. Use up to 24 letters, digits, underscores or hyphens. ATHO and VNM include separate SOLO start files.
+For ATHO, use `--pool tls://noncefoundry.online:19511`. Keep the worker name separate from the wallet address. Use up to 24 letters, digits, underscores or hyphens. All seven coins include separate SOLO start files. Use --mode SOLO or --mode PPLNS with the default pool, or set mode in each JSON section.
 
 For a backup, add `--backup-pool HOST:PORT --retries 1 --retry-pause 5`. The miner checks the primary every 120 seconds. Set `--failback 0` to stay on the backup. ATHO requires TLS for backups too. For other Stratum pools, use `stratum+ssl://` when the server supports TLS.
 
@@ -106,4 +107,4 @@ Use an OpenCL GPU. Allow several minutes and at least 5 GB of free disk space fo
 
 Use port 19461 for PPLNS or 19462 for SOLO. Run **noncefoundryminer --coin IMN --list-devices** to find the GPU index.
 
-In HiveOS use **%WAL%.%WORKER_NAME%**, the pool host and port above, and **coin=imn devices=0**. Use a single device index per flight sheet.
+In HiveOS use **%WAL%.%WORKER_NAME%**, the pool host and port above, and **coin=imn devices=0**. For multiple GPUs use devices=0,2 or devices=all. You can also add dual=varv or dual=bi3 and a CPU wallet. IMN uses --power for the GPU duty cycle and --intensity 10 through 24 for the batch exponent. The default exponent is 18. IMN backups use TCP and must serve the same network. Timed runs stop on disconnect. Automatic failover is for continuous mining.

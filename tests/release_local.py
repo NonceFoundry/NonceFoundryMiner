@@ -61,12 +61,12 @@ for platform, filename in [
         assert json.loads(files["config.example.json"])["bench"] > 0
         ext = ".bat" if win else ".sh"
         assert "start_DUAL" + ext in files
-        for coin in "IMN IMN_SOLO ATHO ATHO_SOLO VNM VNM_SOLO QTMC VARV BI3 EPROOF".split():
+        for coin in "IMN IMN_SOLO ATHO ATHO_SOLO VNM VNM_SOLO QTMC QTMC_SOLO VARV VARV_SOLO BI3 BI3_SOLO EPROOF EPROOF_SOLO".split():
             text = files["start_" + coin + ext].decode()
             assert "--coin " + coin.split("_")[0] in text
             if coin.startswith("IMN"):
                 assert ("19462" if coin == "IMN_SOLO" else "19461") in text
-                assert "--address" in text and "--watchdog" not in text
+                assert "--address" in text and "--watchdog 60" in text
                 continue
             assert "--watchdog 60" in text and "--address" in text
             if coin == "VNM_SOLO":

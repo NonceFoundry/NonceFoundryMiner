@@ -47,6 +47,9 @@ static void blake3_compress(const uint *cv, const uint *block, uint block_len, u
     uint m[16];
     for (int i = 0; i < 16; i++) m[i] = block[i];
 
+#ifdef IMN_RDNA4
+    #pragma unroll 7
+#endif
     for (int round = 0; round < 7; round++) {
         G(v0, v4, v8, v12, m[0], m[1]);
         G(v1, v5, v9, v13, m[2], m[3]);
@@ -109,11 +112,20 @@ __kernel void search(__global const uint *dataset,
                       as_ulong((uint2)(seed[(lane*4+2)%16],seed[(lane*4+3)%16])));
     __global const ulong2 *items=(__global const ulong2*)dataset;
     for(uint r=0;r<NUM_DATASET_ACCESSES;r++){
+#ifdef IMN_RDNA4
+        // Exchange item indices within each eight-lane team without a group barrier.
+        uint offset = ((uint)m.x % DATASET_ITEMS) * 8u;
+        uint src = base << 2;
+        ulong2 a = items[__builtin_amdgcn_ds_bpermute(src, offset) + lane];
+        ulong2 b = items[__builtin_amdgcn_ds_bpermute(src + 4, offset) + lane];
+        ulong2 c = items[__builtin_amdgcn_ds_bpermute(src + 8, offset) + lane];
+#else
         shared[r&1][tid]=(uint)m.x;
         barrier(CLK_LOCAL_MEM_FENCE);
         ulong2 a=items[(ulong)(shared[r&1][base]%DATASET_ITEMS)*8+lane];
         ulong2 b=items[(ulong)(shared[r&1][base+1]%DATASET_ITEMS)*8+lane];
         ulong2 c=items[(ulong)(shared[r&1][base+2]%DATASET_ITEMS)*8+lane];
+#endif
         m=a*as_ulong2((as_uint4(m)*0x01000193u)^as_uint4(b))+(m^c);
     }
     uint4 w=as_uint4(m);

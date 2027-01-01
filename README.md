@@ -9,6 +9,20 @@
 
 Extract the archive and run the start file for your coin, such as `start_QTMC.bat` or `./start_QTMC.sh`. Enter your public wallet address when prompted.
 
+## Quick start
+
+Use your public address for the coin you selected. Never enter a seed phrase or a private key.
+
+    noncefoundryminer --coin IMN --mode PPLNS -u YOUR_ADDRESS.rig01 --devices 0
+    noncefoundryminer --coin QTMC --mode SOLO -u YOUR_ADDRESS.rig01 --devices 0
+    noncefoundryminer --coin VARV --mode PPLNS -u YOUR_ADDRESS.cpu01 --threads 4
+
+Replace the ticker with any supported coin. Use GPU options for GPU coins and thread counts for CPU coins. On Linux prefix the command with ./ and on PowerShell use .\noncefoundryminer.exe.
+
+The default launcher uses PPLNS. Choose the file ending in _SOLO for solo mining. For custom pools set -o HOST:PORT and omit --mode unless the protocol uses an explicit mode (ATHO).
+
+Use --list-coins for both ports, --list for GPU IDs, --bench 15 for an offline test and --api-port 4067 for local stats. IMN builds a large dataset on first use.
+
 ## Examples
 
 Open a terminal in the extracted folder. Copy one command at a time. Press `Ctrl+C` to stop.

@@ -41,7 +41,7 @@ set "POOL={pool}"
     if coin=="VNM": bat+='echo Veinium mainnet launches 2 January 2027 at 17:00 UTC. Mining opens once the node is synced. Check https://noncefoundry.online/vnm\necho Pool %POOL%\nif not defined POOL set /p "POOL=VNM Stratum host:port: "\nif not defined POOL exit /b 1\nif not defined WALLET set /p "WALLET=Public VNM address: "\nset "BACKEND=opencl"\n'
     if not custom and coin!="VNM":
         bat+=f'if not defined WALLET set /p "WALLET=Public {coin} address: "\n'
-    if not custom:bat+='if not defined WALLET exit /b 1\n'
+    if not custom:bat+='if not defined WALLET exit /b 1\nset /p "WORKER=Worker name [rig01]: "\n'
     if custom:
         bat+='''rem Enter the parameters specified by your coin. Never enter private keys.
 set "PARAM_N="
@@ -73,7 +73,7 @@ set "RIG=rig01"
 set /p "RIG=Worker name [rig01]: "
 if not defined WALLET exit /b 1
 setlocal EnableDelayedExpansion
-".\\noncefoundryminer.exe" --coin IMN --pool noncefoundry.online:{19462 if mode=="SOLO" else 19461} --address "!WALLET!" --worker "!RIG!" --device 0
+".\\noncefoundryminer.exe" --coin IMN --pool noncefoundry.online:{19462 if mode=="SOLO" else 19461} --address "!WALLET!" --worker "!RIG!" --device 0 --watchdog 60
 set "RC=!errorlevel!"
 pause
 exit /b !RC!
@@ -104,7 +104,9 @@ exit /b !RC!
         launcher("VNM",item["pool"],True)
         assets["start_VNM_SOLO.bat"]=assets["start_VNM.bat"].replace(b"19501",b"19502").replace(b"VNM - GPU",b"VNM SOLO - GPU")
     else:
-        launcher(item["symbol"].upper(), item["pool"], not item["cpu"])
+        coin=item["symbol"].upper()
+        launcher(coin, item["pool"], not item["cpu"])
+        assets[f"start_{coin}_SOLO.bat"]=assets[f"start_{coin}.bat"].replace(item["pool"].encode(),item["solo_pool"].encode()).replace(f" - {coin} - ".encode(),f" - {coin} SOLO - ".encode())
 launcher("YESPOWER", "", False, custom=True)
 
 assets["start_DUAL.bat"] = (root / "start_dual.bat").read_bytes()

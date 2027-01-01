@@ -79,6 +79,7 @@ fn colors() -> bool {
     }
 }
 struct Stats {
+    imn_power: u8,
     direct_blocks: Option<u64>,
     prepared: Option<Authorized>,
     shared: Option<Arc<multi::Allocator>>,
@@ -126,6 +127,7 @@ impl Stats {
     ) -> Self {
         let t = Instant::now();
         Self {
+            imn_power: 100,
             direct_blocks: None,
             prepared: None,
             shared: None,
@@ -236,10 +238,10 @@ impl Stats {
         let efficiency=monitor::efficiency(self.good,self.bad,self.stale);
         let (temp,watts)=self.shared.as_ref().and_then(|a|a.board.as_ref()).map(|b|b.sensors(self.idx)).unwrap_or_default();
         if self.kind=="GPU" && state=="Mining"{control::adjust(temp,rate(1));}
-        control::report(json!({"pool":self.endpoint,"worker":self.worker,"temp_c":temp,"watts":watts,"idx":self.idx,"kind":self.kind,"coin":self.coin,"state":state,
+        control::report(json!({"power_status":if self.coin=="IMN"{Some(power::status(80))}else{None},"pool":self.endpoint,"worker":self.worker,"temp_c":temp,"watts":watts,"idx":self.idx,"kind":self.kind,"coin":self.coin,"state":state,
             "hps":speed,"instant_hps":rate(1),"avg_hps":self.averages,"best_share":self.audit.best,
             "efficiency_pct":efficiency,"blocks_found":blocks,"pool_hps_15m":pool_rate,"fee":self.audit.view(),"fee_policy":self.fee_label(),
-            "intensity":if self.kind=="GPU"{Some(control::duty())}else{None},"pool_stats":account,"accepted":self.good,"rejected":self.bad,"stale":self.stale,"pending":waiting,
+            "intensity":if self.coin=="IMN"{Some(power::duty(self.imn_power) as u32)}else if self.kind=="GPU"{Some(control::duty())}else{None},"pool_stats":account,"accepted":self.good,"rejected":self.bad,"stale":self.stale,"pending":waiting,
             "latency_ms":self.ms,"avg_latency_ms":self.avg_ms(),"uptime":self.start.elapsed().as_secs()}));
         #[cfg(target_os = "linux")]
         if let Some(dir) = std::env::var_os("QTMC_STATS_DIR") {
@@ -741,6 +743,7 @@ fn coin_by_name(name: &str) -> Option<pool::Coin> {
 }
 
 mod imn;
+mod options;
 mod power;
 mod efficiency;
 #[tokio::main(worker_threads = 2)]
@@ -791,15 +794,7 @@ async fn main() -> Result<()> {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--list-coins" => {
-                let mut coins: Vec<_> = pool::COINS.iter().map(|coin| {
-                    let mut row=json!({"symbol":coin.symbol,"pool":coin.default_pool,"cpu":coin.cpu()});
-                    if coin.algo==pool::Algo::Atho {
-                        row["modes"]=json!(["PPLNS","SOLO"]);
-                        row["protocol"]=json!("atho-nf/1");
-                    }
-                    row
-                }).collect();
-                coins.push(json!({"symbol":"imn","cpu":false,"pool":"noncefoundry.online:19461","solo_pool":"noncefoundry.online:19462","protocol":"stratum+tcp","modes":["PPLNS","SOLO"],"requires_pool":true}));
+                let coins = options::catalog();
                 println!("{}", json!({"version": env!("CARGO_PKG_VERSION"), "coins": coins}));
                 return Ok(());
             }
@@ -877,6 +872,7 @@ async fn main() -> Result<()> {
                     varv      VARV Yespower on CPU, Stratum V1\n  bi3       BI3 Yespower on CPU, Stratum V1\n  \
                     yespower  Custom Yespower 1.0 (external pools: 1% via VARV 2048/8 or BI3 2048/32, otherwise 0%): --param-n N --param-r R [--param-key KEY] -o HOST:PORT\n\n\
                     ATHO --coin ATHO --pool tls://noncefoundry.online:19511 --address ADDRESS --mode PPLNS|SOLO --device 0 [--until-block]\n\
+                    Pool --mode PPLNS|SOLO (default PPLNS), -u WALLET.WORKER, -o HOST:PORT\n\
                     GPU  --devices all|0,2 (default all) --device INDEX --list --no-tune --portable\n\
                     CPU  Auto-tune VARV/BI3 at startup and during mining. Override with --threads N, --no-tune or --retune\n\
                     Windows CPU  --huge-pages --cpu-affinity physical|performance|0xMASK\n\
@@ -1005,6 +1001,7 @@ async fn main() -> Result<()> {
     ensure!(!coin.cpu() || device_spec.is_none(), "GPU selection requires a GPU coin");
     ensure!(!coin.cpu() || intensity.is_none(),"Intensity requires a GPU");
     let built = match coin.algo {
+        pool::Algo::Hallmark=>anyhow::bail!("Use --coin imn"),
         pool::Algo::Atho=>anyhow::bail!("Use --coin atho"),
         pool::Algo::Groestl=>anyhow::bail!("Use --coin vnm"),
         pool::Algo::Qtmc | pool::Algo::Eproof => {

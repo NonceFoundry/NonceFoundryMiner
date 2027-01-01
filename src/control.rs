@@ -256,9 +256,12 @@ fn config(v: Value) -> Result<Plan> {
     }
     for kind in ["gpu", "cpu"] {
         let Some(section) = v.get(kind) else { continue };
+        let mut row = section.clone();
+        crate::options::section(&mut row, bench.is_some())?;
+        let section = &row;
         if section["coin"].as_str().is_some_and(|s|s.eq_ignore_ascii_case("imn")){
-            ensure!(kind=="gpu" && bench.is_none(),"IMN requires a GPU mining configuration");
-            p.jobs.push(crate::imn::config_args(section)?);
+            ensure!(kind=="gpu","IMN requires a GPU mining configuration");
+            p.jobs.push(crate::imn::config_args_for(section, bench)?);
             continue;
         }
         let coin = section["coin"]
@@ -498,7 +501,7 @@ fn run(mut p: Plan) -> Result<()> {
     if !isolated {
         let mut jobs=vec![];
         for args in p.jobs {
-            if scheduler::separate(&args) && scheduler::gpu_job(&args) {
+            if (scheduler::separate(&args) || scheduler::imn_multi(&args)) && scheduler::gpu_job(&args) {
                 jobs.extend(scheduler::expand(vec![args])?);
             } else {jobs.push(args)}
         }
@@ -650,6 +653,7 @@ pub fn prepare() -> Result<Option<Vec<String>>> {
         });
         return Ok(Some(args));
     }
+    let args = crate::options::normalize(args)?;
     match args.first().map(String::as_str) {
         Some("--diagnostics") => {
             ensure!(args.len() == 1, "Use --diagnostics alone");
@@ -706,7 +710,7 @@ pub fn prepare() -> Result<Option<Vec<String>>> {
             _ => {
                 let flag = matches!(
                     a.as_str(),
-                    "--until-block" | "--serial" | "--no-tune"
+                    "--eco" | "--benchmark" | "--efficiency-test" | "--measure" | "--no-cache" | "--until-block" | "--serial" | "--no-tune"
                         | "--portable"
                         | "--retune"
                         | "--list"
@@ -766,7 +770,8 @@ pub fn prepare() -> Result<Option<Vec<String>>> {
             if !matches!(c.symbol,"atho"|"vnm"){a.extend(rest.clone());}
             p.jobs.push(a);
         }
-    } else if (scheduler::separate(&rest) && scheduler::gpu_job(&rest)) || p.watch > 0 || p.api > 0 || p.interactive || p.log.is_some() || p.pool_stats {
+        p.jobs.push(vec!["--coin".into(),"imn".into(),"--bench".into(),n.to_string()]);
+    } else if (scheduler::separate(&rest) && scheduler::gpu_job(&rest)) || scheduler::imn_multi(&rest) || p.watch > 0 || p.api > 0 || p.interactive || p.log.is_some() || p.pool_stats {
         ensure!(
             rest.iter().any(|a| matches!(
                 a.as_str(),

@@ -8,6 +8,7 @@ use tokio::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Algo {
+    Hallmark,
     Atho,
     Groestl,
     /// QTMC_POW_V1 on OpenCL GPUs, qtmc/1 protocol.
@@ -68,6 +69,10 @@ pub const EPROOF: Coin = Coin {
     developer_address: None,
     hrp: None,
     unit: UNIT,
+};
+pub const IMN: Coin = Coin {
+    symbol: "imn", name: "IMN", algo: Algo::Hallmark,
+    default_pool: crate::options::IMN, developer_address: None, hrp: None, unit: UNIT,
 };
 pub const ATHO: Coin=Coin{symbol:"atho",name:"ATHO",algo:Algo::Atho,default_pool:"tls://noncefoundry.online:19511",developer_address:None,hrp:None,unit:UNIT};
 pub const VNM: Coin=Coin{symbol:"vnm",name:"VNM",algo:Algo::Groestl,default_pool:"stratum+tcp://noncefoundry.online:19501",developer_address:None,hrp:None,unit:UNIT};

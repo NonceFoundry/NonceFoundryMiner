@@ -24,7 +24,12 @@ pub(super) fn validate(p: &Plan, check_devices: bool) -> Result<()> {
     }
     for args in &p.jobs {
         let get = |key: &str| args.windows(2).find(|a| a[0] == key).map(|a| a[1].as_str());
-        if args[1]=="imn" {
+        if args.get(1).is_some_and(|a|a=="imn") {
+            if let Some(spec) = get("--devices") {
+                if spec=="all" && check_devices {crate::imn::eligible_devices()?;}
+                multi::select(spec, if check_devices {crate::imn::device_count()?} else {256})?;
+                continue;
+            }
             if check_devices {crate::imn::check_device(get("--device").unwrap_or("0").parse()?)?;}
             continue;
         }

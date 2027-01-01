@@ -88,20 +88,31 @@ fn value<'a>(args: &'a [String], keys: &[&str]) -> Option<&'a str> {
 pub(super) fn atho(args:&[String])->bool {
     value(args,&["--coin","--algo","-a"]).is_some_and(|s|s.eq_ignore_ascii_case("atho"))
 }
+pub(super) fn imn_multi(args: &[String]) -> bool {
+    value(args,&["--coin","--algo","-a"]).is_some_and(|s|s.eq_ignore_ascii_case("imn"))
+        && args.iter().any(|a|a=="--devices")
+}
 pub(super) fn separate(args:&[String])->bool {atho(args)||vnm(args)}
 pub(super) fn vnm(args:&[String])->bool {
     value(args,&["--coin","--algo","-a"]).is_some_and(|s|s.eq_ignore_ascii_case("vnm"))
 }
 pub(super) fn count_for(args:&[String])->Result<usize>{
     if vnm(args) && value(args,&["--backend"])==Some("cuda"){return crate::vnm::cuda_count()}
-    let _=args;
+    if imn_multi(args) {return crate::imn::device_count();}
+
     Ok(crate::gpu::devices()?.len())
 }
 fn split(args: Vec<String>, count: usize) -> Result<Vec<Vec<String>>> {
+    if imn_multi(&args) {
+        ensure!(!args.iter().any(|a| a=="--device"),"Specify GPU selection only once");
+    }
     let ids = crate::multi::select(
         value(&args, &["--device", "--devices"]).unwrap_or("all"),
         count,
     )?;
+    let ids = if imn_multi(&args) && value(&args,&["--devices"])==Some("all") {
+        crate::imn::eligible_devices()?
+    } else { ids };
     let n = ids.len();
     let high = value(&args, &["--temp-stop"]).unwrap_or("85");
     let low = value(&args, &["--temp-resume"]).unwrap_or("75");
@@ -109,7 +120,7 @@ fn split(args: Vec<String>, count: usize) -> Result<Vec<Vec<String>>> {
     if let Some(v) = value(&args, &["--intensity"]).filter(|s| *s != "auto") {
         intensity(v, n)?;
     }
-    if n == 1 && !separate(&args) {
+    if n == 1 && !separate(&args) && !imn_multi(&args) {
         return Ok(vec![args]);
     }
     let worker = value(&args, &["--worker"]).unwrap_or("gpu");
@@ -133,7 +144,7 @@ fn split(args: Vec<String>, count: usize) -> Result<Vec<Vec<String>>> {
                         },
                     ]);
                 }
-                "--no-tune" | "--retune" | "--portable" | "--serial" | "--until-block" => a.push(k.clone()),
+                "--eco" | "--no-cache" | "--benchmark" | "--measure" | "--efficiency-test" | "--no-tune" | "--retune" | "--portable" | "--serial" | "--until-block" => a.push(k.clone()),
                 _ => {
                     a.push(k.clone());
                     a.push(iter.next().context("Missing value")?.clone());
@@ -156,7 +167,7 @@ fn split(args: Vec<String>, count: usize) -> Result<Vec<Vec<String>>> {
 }
 pub(super) fn gpu_job(args: &[String]) -> bool {
     let name = value(args, &["--coin", "-a", "--algo"]).unwrap_or("qtmc");
-    crate::coin_by_name(name).is_some_and(|c| !c.cpu())
+    (imn_multi(args) || crate::coin_by_name(name).is_some_and(|c| !c.cpu()))
         && !args
             .iter()
             .any(|a| matches!(a.as_str(), "--list" | "--preview" | "--test"))
@@ -194,6 +205,17 @@ mod tests {
             let (base, n) = allocate(&l, &raw).unwrap().unwrap();
             assert_eq!(base, prefix | (((255u64 << 32) + (i << 26)) & ((1 << 40)-1)));
             assert_eq!(n, 1 << 26);
+        }
+    }
+    #[test]
+    fn imn_devices() {
+        let args="--coin imn --devices 2,0 --worker rig --pool noncefoundry.online:19462 --power 92".split_whitespace().map(String::from).collect();
+        let jobs=split(args,3).unwrap();
+        assert_eq!(jobs.len(),2);
+        for (row,id) in jobs.iter().zip(["2","0"]) {
+            assert_eq!(value(row,&["--device"]),Some(id));
+            assert_eq!(value(row,&["--worker"]).unwrap(),format!("rig_{id}"));
+            assert_eq!(value(row,&["--power"]),Some("92"));
         }
     }
     #[test]
