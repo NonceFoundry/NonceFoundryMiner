@@ -1,6 +1,6 @@
 # NonceFoundry Miner
 
-**v2.3.0** · [Windows x64][win] · [Linux x64][linux] · [HiveOS][hive] · [SHA256][sha]
+**v2.3.1** · [Windows x64][win] · [Linux x64][linux] · [HiveOS][hive] · [SHA256][sha]
 
 | Hardware | Coins |
 | --- | --- |
@@ -21,7 +21,7 @@ Replace the ticker with any supported coin. Use GPU options for GPU coins and th
 
 The default launcher uses PPLNS. Choose the file ending in _SOLO for solo mining. For custom pools set -o HOST:PORT and omit --mode unless the protocol uses an explicit mode (ATHO).
 
-Use --list-coins for both ports, --list for GPU IDs, --bench 15 for an offline test and --api-port 4067 for local stats. IMN builds a large dataset on first use.
+Use --list-coins for both ports, --list for GPU IDs, --bench 15 for an offline test and --api-port 4067 for local stats. IMN prepares a 4.6 GB dataset in GPU memory at every start.
 
 ## Examples
 
@@ -48,7 +48,7 @@ Mine VARV with four CPU threads
 .\noncefoundryminer.exe --coin VARV --threads 4
 ```
 
-Start Internet Money with **start_IMN** (PPLNS) or **start_IMN_SOLO** (SOLO). Enter your public IMN address and worker name. The first run builds a dataset on disk.
+Start Internet Money with **start_IMN** (PPLNS) or **start_IMN_SOLO** (SOLO). Enter your public IMN address and worker name.
 
 Mine ATHO solo
 
@@ -85,7 +85,7 @@ Mine VARV with four CPU threads
 ./noncefoundryminer --coin VARV --threads 4
 ```
 
-Start Internet Money with **start_IMN** (PPLNS) or **start_IMN_SOLO** (SOLO). Enter your public IMN address and worker name. The first run builds a dataset on disk.
+Start Internet Money with **start_IMN** (PPLNS) or **start_IMN_SOLO** (SOLO). Enter your public IMN address and worker name.
 
 Mine ATHO solo
 
@@ -122,7 +122,7 @@ coin=qtmc devices=0,1 intensity=90 dual=varv cpu-wallet=YOUR_VARV_ADDRESS thread
 
 [Setup](https://github.com/NonceFoundry/NonceFoundryMiner/blob/main/docs/setup.md) · [Dual mining](https://github.com/NonceFoundry/NonceFoundryMiner/blob/main/docs/setup.md#dual-mining) · [HiveOS setup](https://github.com/NonceFoundry/NonceFoundryMiner/blob/main/docs/setup.md#hiveos) · [Changelog](CHANGELOG.md)
 
-[win]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.3.0/NonceFoundryMiner-2.3.0-Windows-x64.zip
-[linux]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.3.0/NonceFoundryMiner-2.3.0-Linux-x64.tar.gz
-[hive]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.3.0/noncefoundryminer-2.3.0.tar.gz
-[sha]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.3.0/SHA256SUMS-2.3.0.txt
+[win]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.3.1/NonceFoundryMiner-2.3.1-Windows-x64.zip
+[linux]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.3.1/NonceFoundryMiner-2.3.1-Linux-x64.tar.gz
+[hive]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.3.1/noncefoundryminer-2.3.1.tar.gz
+[sha]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.3.1/SHA256SUMS-2.3.1.txt

@@ -14,6 +14,20 @@ use std::{
 };
 
 const PREFIX: &str = "@nfm-stats ";
+const ALIVE: &str = "@nfm-alive";
+
+/// Tells the watchdog that slow work before mining is still moving.
+pub fn alive() {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if std::env::var_os("NFM_CHILD").is_none() {
+        return;
+    }
+    let mut last = LAST.lock().unwrap();
+    if last.is_none_or(|at| at.elapsed() >= Duration::from_secs(5)) {
+        *last = Some(Instant::now());
+        println!("{ALIVE}");
+    }
+}
 static CHILD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 pub fn report(data: Value) {
     if *CHILD.get_or_init(|| std::env::var_os("NFM_CHILD").is_some()) {
@@ -359,6 +373,7 @@ impl Drop for Finished {
 }
 struct Running {
     child: Child,
+    alive: Arc<Mutex<Instant>>,
     reader: Option<thread::JoinHandle<()>>,
 }
 impl Drop for Running {
@@ -414,10 +429,16 @@ fn launch(
         }
     });
     let log_file = channels.log.clone();
+    let alive = Arc::new(Mutex::new(Instant::now()));
+    let beat = alive.clone();
     let reader = thread::spawn(move || {
         let mut stalled = BTreeMap::<u64, Instant>::new();
         for line in BufReader::new(output).lines().map_while(Result::ok) {
             if isolated && scheduler::dispatch(&line, &channels.ledger, &tx) {
+                continue;
+            }
+            if line == ALIVE {
+                *beat.lock().unwrap() = Instant::now();
                 continue;
             }
             {
@@ -456,6 +477,7 @@ fn launch(
     });
     Ok(Running {
         child,
+        alive,
         reader: Some(reader),
     })
 }
@@ -576,7 +598,6 @@ fn supervise(p: Plan, isolated: bool, stop: Arc<std::sync::atomic::AtomicBool>) 
                     }
                 }
                 let mut proc = launch(&current, id, rows.clone(), attempt, channels.clone())?;
-                let started = Instant::now();
                 loop {
                     if stop.load(Ordering::Relaxed) {
                         return Ok(());
@@ -588,7 +609,9 @@ fn supervise(p: Plan, isolated: bool, stop: Arc<std::sync::atomic::AtomicBool>) 
                         eprintln!("Worker {} exited: {status}", id + 1);
                         break;
                     }
-                    if expired(&rows, id, started, watch) {
+                    // There are no statistics to check while a worker prepares its dataset
+                    let alive = *proc.alive.lock().unwrap();
+                    if alive.elapsed().as_secs() >= watch && expired(&rows, id, alive, watch) {
                         eprintln!("Worker {} missed heartbeat", id + 1);
                         break;
                     }

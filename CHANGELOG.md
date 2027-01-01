@@ -1,3 +1,11 @@
+# 2.3.1
+
+- IMN builds its dataset on the GPU in seconds. It no longer needs 4.6 GB of RAM per card or a cache file on disk.
+- Watchdog no longer restarts workers that are still preparing the dataset.
+- If a card cannot build the dataset, workers take turns on the CPU and share one file.
+- IMN keeps the dataset in GPU memory when the pool connection drops.
+- HiveOS package installs under the right name and accepts options such as `--coin IMN`.
+
 # 2.3.0
 
 - Mine Internet Money (IMN) on OpenCL GPUs with separate PPLNS and SOLO launchers.

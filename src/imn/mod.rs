@@ -1,17 +1,20 @@
 //! Adapted from Internet Money 8dfe5572, see LICENSE in this directory.
 //! OpenCL GPU miner for Hallmark, Internet Money's proof of work (FishHash).
 //!
-//! The dataset is built on the CPU with the same code the node uses and copied to the graphics
-//! card; the card searches nonces. Every nonce the card reports is checked on the CPU before it
-//! is submitted, so a faulty driver or card cannot produce an invalid block.
+//! The card builds the dataset in its own memory from the light cache, then searches nonces.
+//! Every nonce the card reports is checked on the CPU before it is submitted, so a faulty
+//! driver or card cannot produce an invalid block.
 //!
-//! Building the full-size dataset takes minutes, so it is kept on disk between runs. Whatever
-//! is loaded, the card is compared with the CPU on a set of nonces before any mining.
+//! If the card cannot build the dataset, the CPU does. That takes minutes, so the result is
+//! kept on disk, and workers take turns. Either way, the card is compared with the CPU on a
+//! set of nonces before any mining.
+
+mod fishhash;
 
 use clap::Parser;
 use imoney_core::Hash;
 use imoney_pow::target::compact_to_u256;
-use imoney_pow::{HallmarkPow, PowMode, PowParams};
+use imoney_pow::{network_seed, HallmarkPow, PowMode, PowParams};
 use opencl3::command_queue::CommandQueue;
 use opencl3::context::Context;
 use opencl3::device::{Device, CL_DEVICE_TYPE_GPU};
@@ -33,6 +36,7 @@ type Error = Box<dyn std::error::Error>;
 
 const MAINNET_GENESIS: &str = "3b4ef15fef27f97afb0c321358bcfff9014d5332ccbb0b03fd46d9017ce55841";
 const KERNEL_SOURCE: &str = include_str!("search.cl");
+const DATASET_SOURCE: &str = include_str!("dataset.cl");
 /// Must match MAX_RESULTS in search.cl
 const MAX_RESULTS: usize = 64;
 /// How long one block template is searched before a fresh one is fetched
@@ -173,23 +177,77 @@ struct GpuSearcher {
     target: Buffer<cl_uint>,
     results: Buffer<cl_uint>,
     duty: u8,
+    /// Set when the card reported an error. Its memory is not trusted afterwards.
+    failed: bool,
     // Dropped last: the buffers and queue above belong to it
     _program: Program,
     _context: Context,
 }
 
 impl GpuSearcher {
-    fn new(device: &Device, flat: &[u32]) -> Result<Self, Error> {
-        Self::upload(device, flat.len(), |queue, dataset| {
-            // SAFETY: the source covers the entire allocation and the write is blocking.
-            unsafe { queue.enqueue_write_buffer(dataset, CL_BLOCKING, 0, flat, &[])?; }
+    /// Builds the dataset on the card itself.
+    fn generate(device: &Device, cache: &[fishhash::Hash512], items: usize) -> Result<Self, Error> {
+        Self::upload(device, items * 32, |context, queue, dataset| {
+            let options = format!("-D CACHE_ITEMS={}u", cache.len());
+            let program = Program::create_and_build_from_source(context, DATASET_SOURCE, &options)
+                .map_err(|log| format!("the dataset kernel did not compile: {log}"))?;
+            let kernel = Kernel::create(&program, "build")?;
+            let flat = cache.as_flattened();
+            // SAFETY: the light cache buffer has exactly the length of its source. Each work
+            // item writes one half item, and the range stays inside the dataset.
+            unsafe {
+                let mut light =
+                    Buffer::<cl_uint>::create(context, CL_MEM_READ_ONLY, flat.len(), ptr::null_mut())?;
+                queue.enqueue_write_buffer(&mut light, CL_BLOCKING, 0, flat, &[])?;
+                let total = items * 2;
+                let mut shown = 0;
+                // Short runs keep the display responsive and let the watchdog see progress
+                for start in (0..total).step_by(BUILD_BATCH) {
+                    ExecuteKernel::new(&kernel)
+                        .set_arg(&light)
+                        .set_arg(&*dataset)
+                        .set_global_work_offset(start)
+                        .set_global_work_size(BUILD_BATCH.min(total - start))
+                        .enqueue_nd_range(queue)?;
+                    queue.finish()?;
+                    progress(start + BUILD_BATCH, total, &mut shown);
+                }
+            }
             Ok(())
         })
     }
 
+    /// Builds the dataset on the CPU in parts, copying each to the card and to `keep`.
+    fn from_cpu(
+        device: &Device,
+        cache: &[fishhash::Hash512],
+        items: usize,
+        mut keep: Option<std::fs::File>,
+    ) -> Result<(Self, Option<std::fs::File>), Error> {
+        let gpu = Self::upload(device, items * 32, |_, queue, dataset| {
+            let mut part = vec![[0u32; 32]; items.min(CPU_PART)];
+            let mut shown = 0;
+            for first in (0..items).step_by(CPU_PART) {
+                let part = &mut part[..(items - first).min(CPU_PART)];
+                fishhash::fill(cache, first, part);
+                let flat = part.as_flattened();
+                // SAFETY: the offset is in bytes and the part ends inside the dataset.
+                unsafe { queue.enqueue_write_buffer(dataset, CL_BLOCKING, first * 128, flat, &[])?; }
+                if let Some(Err(e)) = keep.as_mut().map(|file| file.write_all(as_bytes(flat))) {
+                    eprintln!("[-] Could not keep the dataset on disk: {e}");
+                    keep = None;
+                }
+                progress(first + CPU_PART, items, &mut shown);
+            }
+            Ok(())
+        })?;
+        Ok((gpu, keep))
+    }
+
     fn from_cache(device: &Device, mut file: std::fs::File, words: usize) -> Result<Self, Error> {
-        Self::upload(device, words, |queue, dataset| {
+        Self::upload(device, words, |_, queue, dataset| {
             stream_words(&mut file, words, |offset, chunk| {
+                crate::control::alive();
                 // SAFETY: the offset is in bytes. Blocking writes finish before buffer reuse.
                 unsafe { queue.enqueue_write_buffer(dataset, CL_BLOCKING, offset, chunk, &[])?; }
                 Ok(())
@@ -200,7 +258,7 @@ impl GpuSearcher {
     fn upload(
         device: &Device,
         words: usize,
-        fill: impl FnOnce(&CommandQueue, &mut Buffer<cl_uint>) -> Result<(), Error>,
+        fill: impl FnOnce(&Context, &CommandQueue, &mut Buffer<cl_uint>) -> Result<(), Error>,
     ) -> Result<Self, Error> {
         let context = Context::from_device(device)?;
         let queue = CommandQueue::create_default(&context, 0)?;
@@ -231,8 +289,8 @@ impl GpuSearcher {
         // exactly the length it was created with.
         let (dataset, header, target, results) = unsafe {
             let mut dataset =
-                Buffer::<cl_uint>::create(&context, CL_MEM_READ_ONLY, words, ptr::null_mut())?;
-            fill(&queue, &mut dataset)?;
+                Buffer::<cl_uint>::create(&context, CL_MEM_READ_WRITE, words, ptr::null_mut())?;
+            fill(&context, &queue, &mut dataset)?;
             let header = Buffer::<cl_uint>::create(&context, CL_MEM_READ_ONLY, 8, ptr::null_mut())?;
             let target = Buffer::<cl_uint>::create(&context, CL_MEM_READ_ONLY, 8, ptr::null_mut())?;
             let mut results = Buffer::<cl_uint>::create(
@@ -260,6 +318,7 @@ impl GpuSearcher {
             target,
             results,
             duty: 100,
+            failed: false,
             _program: program,
             _context: context,
         })
@@ -300,6 +359,12 @@ impl GpuSearcher {
     }
 
     fn search(&mut self, start_nonce: u64, count: usize) -> Result<Vec<u64>, Error> {
+        let found = self.search_paced(start_nonce, count);
+        self.failed |= found.is_err();
+        found
+    }
+
+    fn search_paced(&mut self, start_nonce: u64, count: usize) -> Result<Vec<u64>, Error> {
         if count < 4096 {
             return self.search_burst(start_nonce, count);
         }
@@ -465,8 +530,9 @@ fn run(args: Args) -> Result<(), Error> {
         }
         let mut active = server;
         let mut failures = 0;
+        let mut loaded = None;
         loop {
-            match mine_stratum(device, active, &args, batch) {
+            match mine_stratum(device, active, &args, batch, &mut loaded) {
                 Ok(()) => return Ok(()),
                 Err(e) if e.is::<PrimaryReady>() => {
                     active = server;
@@ -636,83 +702,140 @@ fn open_cache(path: &PathBuf, params: PowParams) -> Option<(std::fs::File, usize
     (file.metadata().ok()?.len() == words as u64 * 4).then_some((file, words))
 }
 
-/// Stores a dataset. Written under another name first, so a run that is stopped halfway
-/// never leaves a file that looks complete.
-fn write_cache(path: &PathBuf, flat: &[u32]) -> std::io::Result<()> {
-    if cfg!(target_endian = "big") {
-        return Ok(());
+/// Half items the card computes per run.
+const BUILD_BATCH: usize = 1 << 18;
+/// Items the CPU computes before copying them to the card (32 MB).
+const CPU_PART: usize = 1 << 18;
+
+fn progress(done: usize, total: usize, shown: &mut usize) {
+    crate::control::alive();
+    let percent = done.min(total) * 100 / total;
+    if percent / 20 > *shown / 20 {
+        *shown = percent;
+        println!("[*] Dataset {percent}%");
     }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let partial = path.with_extension("partial");
-    std::fs::write(&partial, as_bytes(flat))?;
-    std::fs::rename(&partial, path)
 }
 
-/// Gets the dataset onto the card, from disk when it is there and from the CPU otherwise, and
-/// confirms the card computes the same hashes as the CPU. Returns the card and a light engine
-/// for checking what it finds.
+/// Waits until no other worker on this machine is building a dataset on the CPU.
+fn turn(cache: Option<&PathBuf>) -> Option<std::fs::File> {
+    let path = match cache.and_then(|path| path.parent()) {
+        Some(dir) => {
+            let _ = std::fs::create_dir_all(dir);
+            dir.join("build.lock")
+        }
+        None => std::env::temp_dir().join("noncefoundry-imn.lock"),
+    };
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).ok()?;
+    let mut told = false;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(file),
+            Err(std::fs::TryLockError::Error(_)) => return None,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if !told {
+                    println!("[*] Another worker is building the dataset, waiting...");
+                    told = true;
+                }
+                crate::control::alive();
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    }
+}
+
+/// Gets the dataset onto the card and confirms the card computes the same hashes as the CPU.
+/// Returns the card and a light engine for checking what it finds.
 fn load(
     device: &Device,
     params: PowParams,
     genesis: Hash,
     args: &Args,
 ) -> Result<(GpuSearcher, HallmarkPow), Error> {
-    let megabytes = params.dataset_items as usize * 128 / (1 << 20);
+    let items = params.dataset_items as usize;
+    let megabytes = items * 128 / (1 << 20);
+    crate::control::alive();
     let light = HallmarkPow::new(params, genesis, PowMode::Light);
     light.context();
-    let cache = cache_path(args, params, &genesis);
+    crate::control::alive();
+    let light_cache = fishhash::build_light_cache(&network_seed(&genesis), params.light_cache_items);
 
-    if let Some(path) = &cache {
+    if std::env::var_os("NFM_CPU_DATASET").is_none() {
+        println!("[*] Building the mining dataset ({megabytes} MB) on the card...");
         let started = Instant::now();
-        if let Some((file, words)) = open_cache(path, params) {
-            let mut gpu = GpuSearcher::from_cache(device, file, words)?;
-            gpu.set_power(args.power);
-            match check_against_cpu(&mut gpu, &light) {
-                Ok(()) => {
-                    println!(
-                        "[+] Dataset ({} MB) loaded from {} in {:.1?}; the card matches the CPU",
-                        megabytes,
-                        path.display(),
-                        started.elapsed()
-                    );
-                    return Ok((gpu, light));
-                }
-                Err(e) => {
-                    eprintln!(
-                        "[-] The stored dataset is not usable ({}). Building it again.",
-                        e
-                    );
-                    let _ = std::fs::remove_file(path);
-                }
+        match GpuSearcher::generate(device, &light_cache, items)
+            .and_then(|mut gpu| check_against_cpu(&mut gpu, &light).map(|()| gpu))
+        {
+            Ok(gpu) => {
+                println!("[+] Built in {:.1?}; the card matches the CPU", started.elapsed());
+                return Ok((with_power(gpu, args), light));
             }
+            Err(e) => eprintln!("[-] The card could not build the dataset ({e}). Using the CPU."),
         }
     }
 
-    println!(
-        "[*] Building the mining dataset ({} MB) on the CPU...",
-        megabytes
-    );
+    let cache = cache_path(args, params, &genesis);
+    if let Some(gpu) = stored(device, params, &light, cache.as_ref()) {
+        return Ok((with_power(gpu, args), light));
+    }
+    let _turn = turn(cache.as_ref());
+    // Another worker may have finished it while this one waited
+    if let Some(gpu) = stored(device, params, &light, cache.as_ref()) {
+        return Ok((with_power(gpu, args), light));
+    }
+    println!("[*] Building the mining dataset ({megabytes} MB) on the CPU...");
     let started = Instant::now();
-    let full = HallmarkPow::new(params, genesis, PowMode::Full);
-    let context = full.context();
-    let flat = context
-        .dataset_words()
-        .ok_or("the dataset was not built")?
-        .as_flattened();
-    println!("[+] Built in {:.1?}", started.elapsed());
-    let mut gpu = GpuSearcher::new(device, flat)?;
-    gpu.set_power(args.power);
-    check_against_cpu(&mut gpu, &light)?;
-    println!("[+] Copied to the card; the card matches the CPU");
-    if let Some(path) = &cache {
-        match write_cache(path, flat) {
-            Ok(()) => println!("[+] Kept in {} for next time", path.display()),
-            Err(e) => eprintln!("[-] Could not keep the dataset on disk: {}", e),
+    // Written under another name first, so a stopped run never leaves a file that looks complete
+    let partial = cache.as_ref().map(|path| path.with_extension("partial"));
+    let file = partial.as_ref().filter(|_| cfg!(target_endian = "little")).and_then(|path| {
+        std::fs::File::create(path)
+            .map_err(|e| eprintln!("[-] Could not keep the dataset on disk: {e}"))
+            .ok()
+    });
+    let built = GpuSearcher::from_cpu(device, &light_cache, items, file)
+        .and_then(|(mut gpu, file)| check_against_cpu(&mut gpu, &light).map(|()| (gpu, file)));
+    let kept = matches!(&built, Ok((_, Some(_))));
+    let built = built.map(|(gpu, _)| gpu);
+    if let (Some(path), Some(partial)) = (&cache, &partial) {
+        if kept && std::fs::rename(partial, path).is_ok() {
+            println!("[+] Kept in {} for next time", path.display());
+        } else {
+            let _ = std::fs::remove_file(partial);
         }
     }
-    Ok((gpu, light))
+    let gpu = built?;
+    println!("[+] Built in {:.1?}; the card matches the CPU", started.elapsed());
+    Ok((with_power(gpu, args), light))
+}
+
+fn with_power(mut gpu: GpuSearcher, args: &Args) -> GpuSearcher {
+    gpu.set_power(args.power);
+    gpu
+}
+
+/// Loads a dataset an earlier run kept on disk.
+fn stored(
+    device: &Device,
+    params: PowParams,
+    light: &HallmarkPow,
+    path: Option<&PathBuf>,
+) -> Option<GpuSearcher> {
+    let path = path?;
+    let started = Instant::now();
+    let (file, words) = open_cache(path, params)?;
+    match GpuSearcher::from_cache(device, file, words)
+        .and_then(|mut gpu| check_against_cpu(&mut gpu, light).map(|()| gpu))
+    {
+        Ok(gpu) => {
+            println!("[+] Dataset loaded from {} in {:.1?}; the card matches the CPU",
+                path.display(), started.elapsed());
+            Some(gpu)
+        }
+        Err(e) => {
+            eprintln!("[-] The stored dataset is not usable ({e}). Building it again.");
+            let _ = std::fs::remove_file(path);
+            None
+        }
+    }
 }
 
 /// Compares the card with the CPU on a set of nonces: for each, the card must accept the
@@ -848,7 +971,21 @@ fn probe(server: &str, genesis: &str) -> Result<bool, Error> {
 }
 
 
-fn mine_stratum(device: &Device, server: &str, args: &Args, batch: usize) -> Result<(), Error> {
+/// A card with its dataset, and the network it belongs to.
+struct Loaded {
+    genesis: Hash,
+    params: PowParams,
+    gpu: GpuSearcher,
+    pow: HallmarkPow,
+}
+
+fn mine_stratum(
+    device: &Device,
+    server: &str,
+    args: &Args,
+    batch: usize,
+    loaded: &mut Option<Loaded>,
+) -> Result<(), Error> {
     let address = args
         .address
         .as_deref()
@@ -907,7 +1044,13 @@ fn mine_stratum(device: &Device, server: &str, args: &Args, batch: usize) -> Res
     if address.starts_with("imn:") && params != PowParams::mainnet() {
         return Err("Wrong IMN network".into());
     }
-    let (mut gpu, pow) = load(device, params, genesis, args)?;
+    if !loaded.as_ref().is_some_and(|l| l.genesis == genesis && l.params == params && !l.gpu.failed) {
+        // Free the card's memory before filling it again
+        *loaded = None;
+        let (gpu, pow) = load(device, params, genesis, args)?;
+        *loaded = Some(Loaded { genesis, params, gpu, pow });
+    }
+    let Loaded { gpu, pow, .. } = loaded.as_mut().unwrap();
 
     send(json!({ "id": 2, "method": "mining.authorize", "params": [address, "x"] }))?;
     println!("[+] Connected to {}", server);

@@ -816,7 +816,7 @@ dependencies = [
 
 [[package]]
 name = "noncefoundryminer"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "anyhow",
  "cc",
@@ -832,6 +832,7 @@ dependencies = [
  "native-tls",
  "opencl3",
  "rand",
+ "rayon",
  "serde",
  "serde_json",
  "sha2",

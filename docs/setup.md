@@ -58,7 +58,7 @@ Each section accepts its own `pool` and `backup_pool`. Run `--check-config confi
 
 ## HiveOS
 
-Choose **Custom** in the Flight Sheet and paste the HiveOS archive URL from the [release](https://github.com/NonceFoundry/NonceFoundryMiner/releases/tag/v2.3.0) into **Installation URL**.
+Choose **Custom** in the Flight Sheet and paste the HiveOS archive URL from the [release](https://github.com/NonceFoundry/NonceFoundryMiner/releases/tag/v2.3.1) into **Installation URL**.
 
 | Field | QTMC example |
 | --- | --- |
@@ -102,7 +102,7 @@ To check an individual executable or archive, run `python tools/release_privacy.
 
 ## Internet Money (IMN)
 
-Use an OpenCL GPU. Allow several minutes and at least 5 GB of free disk space for the first dataset build.
+Use an OpenCL GPU with at least 6 GB of memory. The card builds the dataset at every start, which usually takes seconds. If it cannot, the CPU does it once and keeps the result in `imoney-cache`. That takes longer and needs 5 GB of free disk space.
 
     noncefoundryminer --coin IMN --pool noncefoundry.online:19461 --address YOUR_IMN_ADDRESS --worker rig01 --device 0
 
