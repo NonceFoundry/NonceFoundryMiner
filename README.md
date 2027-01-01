@@ -124,5 +124,5 @@ coin=qtmc devices=0,1 intensity=90 dual=varv cpu-wallet=YOUR_VARV_ADDRESS thread
 
 [win]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.3.0/NonceFoundryMiner-2.3.0-Windows-x64.zip
 [linux]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.3.0/NonceFoundryMiner-2.3.0-Linux-x64.tar.gz
-[hive]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.3.0/noncefoundryminer-2.3.0-HiveOS.tar.gz
+[hive]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.3.0/noncefoundryminer-2.3.0.tar.gz
 [sha]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.3.0/SHA256SUMS-2.3.0.txt

@@ -7,6 +7,29 @@ nfm_config() {
     local -a args=() opts=()
     [[ $login != *.* ]] || rig="${login#*.}"
     read -ra opts <<< "${CUSTOM_USER_CONFIG//$'\n'/ }"
+    # Accept command line spelling too, such as --coin IMN or --mode=SOLO.
+    local -a raw=("${opts[@]}")
+    local i key
+    opts=()
+    for ((i=0; i<${#raw[@]}; i++)); do
+        opt=${raw[i]}
+        key=${opt%%=*}
+        case "$key" in
+            --coin|--algo|-a) key=coin ;;
+            --mode|--devices|--intensity|--threads|--watchdog|--backend|--batch) key=${key#--} ;;
+            --device) key=devices ;;
+            *) opts+=("$opt"); continue ;;
+        esac
+        if [[ $opt == *=* ]]; then
+            value=${opt#*=}
+        else
+            i=$((i+1))
+            value=${raw[i]:-}
+        fi
+        [[ -n $value && $value != -* ]] || { echo "Missing value for $opt" >&2; return 1; }
+        [[ $key != mode ]] || value=${value^^}
+        opts+=("$key=$value")
+    done
     for opt in "${opts[@]}"; do
         case "$opt" in
             algo=*|coin=*)
@@ -47,7 +70,15 @@ nfm_config() {
             *) echo "Unsupported setting: $opt" >&2; return 1 ;;
         esac
     done
-    algo=${algo:-qtmc}
+    if [[ -z $algo ]]; then
+        case "$wallet" in
+            imn:q*) algo=imn ;;
+            big1q*) algo=varv ;;
+            bi31q*) algo=bi3 ;;
+            ep*|tep*) algo=eproof ;;
+            *) algo=qtmc ;;
+        esac
+    fi
     case "$algo" in
         imn) pattern='^imn:q[a-z0-9]{58}$'
             [[ $atho_mode == SOLO ]] && pool=${pool:-noncefoundry.online:19462}

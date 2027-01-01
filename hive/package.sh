@@ -12,7 +12,8 @@ if "$binary" --list-coins | grep -q '"symbol":"vnm"'; then
 fi
 install -m 755 "$binary" hive/h-*.sh "$tmp/noncefoundryminer/"
 install -m 644 hive/h-manifest.conf LICENSE THIRD-PARTY-NOTICES.txt README.md CHANGELOG.md "$tmp/noncefoundryminer/"
-out=${2:-noncefoundryminer-2.3.0-HiveOS.tar.gz}
+# HiveOS reads the miner name and version from this filename.
+out=${2:-noncefoundryminer-2.3.0.tar.gz}
 tar -C "$tmp" --owner=0 --group=0 -czf "$tmp/package.tar.gz" noncefoundryminer
 python3 tools/release_privacy.py "$tmp/package.tar.gz"
 mv "$tmp/package.tar.gz" "$out"

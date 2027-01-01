@@ -22,7 +22,7 @@ sums = []
 for platform, filename in [
     ("Windows", f"NonceFoundryMiner-{version}-Windows-x64.zip"),
     ("Linux", f"NonceFoundryMiner-{version}-Linux-x64.tar.gz"),
-    ("HiveOS", f"noncefoundryminer-{version}-HiveOS.tar.gz"),
+    ("HiveOS", f"noncefoundryminer-{version}.tar.gz"),
 ]:
     path = target / filename
     win = platform == "Windows"
