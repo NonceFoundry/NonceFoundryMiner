@@ -147,7 +147,7 @@ struct Panel {
 impl Panel {
     fn new(args: &Args, d: &opencl3::device::Device) -> Result<Self> {
         let id = args.device;
-        let name = d.name()?;
+        let name = crate::gpu::label(d)?;
         let bus = crate::gpu::bus(d);
         let limit = crate::monitor::limits(&args.temp_stop, &args.temp_resume, 1)?[0];
         if args.intensity == "auto" {
@@ -245,7 +245,7 @@ pub fn launch(cli: Vec<String>) -> Result<()> {
     )?;
     let devices = crate::gpu::devices()?;
     let d = devices.get(args.device).ok_or(anyhow!("GPU unavailable"))?;
-    println!("ATHO {} {}", d.name()?, args.mode);
+    println!("ATHO {} {}", crate::gpu::label(d)?, args.mode);
     let panel = Panel::new(&args, d)?;
     #[cfg(feature = "cuda")]
     if args.backend != "opencl" && d.vendor_id()? == 0x10de {

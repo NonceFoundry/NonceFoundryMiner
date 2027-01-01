@@ -107,7 +107,7 @@ pub(super) fn diagnostics() {
             .as_ref()
             .map(|list| {
                 list.iter().enumerate().map(|(i,d)|json!({
- "gpu":i,"name":d.name().ok(),"bus":gpu::bus(d),"driver":d.driver_version().ok(),
+ "gpu":i,"name":gpu::label(d).ok(),"bus":gpu::bus(d),"driver":d.driver_version().ok(),
  "memory_mib":d.global_mem_size().ok().map(|n|n>>20),"opencl":d.version().ok()
  })).collect()
             })

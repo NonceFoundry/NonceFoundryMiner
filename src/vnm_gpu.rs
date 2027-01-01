@@ -32,7 +32,7 @@ impl Device {
         let devices = crate::gpu::devices()?;
         ensure!(id < devices.len(), "missing GPU");
         let d = &devices[id];
-        println!("VNM OpenCL | {}", d.name()?);
+        println!("VNM OpenCL | {}", crate::gpu::label(d)?);
         let ctx = Context::from_device(d)?;
         let queue = CommandQueue::create_default(&ctx, 0)?;
         let prog = Program::create_and_build_from_source(&ctx, include_str!("../cuda/vnm.cl"), "")

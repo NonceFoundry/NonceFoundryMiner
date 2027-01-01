@@ -272,7 +272,7 @@ impl GpuSearcher {
         let program = if rdna4 {
             match compile(&format!("{options} -D IMN_RDNA4")) {
                 Ok(program) => {
-                    println!("[+] IMN OpenCL: gfx1201 wave exchange");
+                    println!("[+] IMN OpenCL: wave exchange");
                     Ok(program)
                 }
                 Err(_) => {
@@ -509,7 +509,7 @@ fn run(args: Args) -> Result<(), Error> {
             println!(
                 "{}: {} ({}, {} MB)",
                 i,
-                device.name().unwrap_or_default().trim(),
+                crate::gpu::label(device).unwrap_or_default(),
                 device.vendor().unwrap_or_default().trim(),
                 device.global_mem_size().unwrap_or(0) / (1 << 20)
             );
@@ -519,7 +519,7 @@ fn run(args: Args) -> Result<(), Error> {
     let device = devices
         .get(args.device)
         .ok_or("no such graphics card; see --list-devices")?;
-    println!("[*] Card: {}", device.name().unwrap_or_default().trim());
+    println!("[*] Card: {}", crate::gpu::label(device).unwrap_or_default());
 
     crate::power::start(&device, args.profile, args.power, true);
     let batch = 1usize << args.intensity.min(30);
@@ -1125,7 +1125,7 @@ fn mine_stratum(
     }
 
     let pool = crate::pool::Pool::parse_with(server, false)?;
-    let name = device.name()?;
+    let name = crate::gpu::label(device)?;
     let bus = crate::gpu::bus(device);
     let id = args.device;
     let mode = match pool.port { 19461 => "pplns", 19462 => "solo", _ => "custom" };

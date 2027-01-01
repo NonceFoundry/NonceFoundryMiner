@@ -407,10 +407,7 @@ impl Gpu {
             .into_iter()
             .find(|&n| n <= limit && (nv || n <= 128))
             .context("Invalid group limit")?;
-        let name = match d.name()?.as_str() {
-            "gfx1201" => "AMD Radeon RX 9070 series".to_string(),
-            n => n.to_string(),
-        };
+        let name = label(d)?;
         println!(
             "GPU  {}   |   {}   |   WG {}   |   Unroll {unroll}",
             name,
@@ -679,6 +676,16 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {f.write_str("GPU operation failed")}
 }
 impl std::error::Error for Failure {}
+/// The card's retail name. AMD reports only a chip code such as gfx1032 as the device name.
+pub fn label(d:&Device)->Result<String>{
+    if d.vendor_id()?==0x1002 {
+        if let Ok(name)=d.board_name_amd() {
+            let name=name.trim_matches(|c:char|c=='\0'||c.is_whitespace());
+            if !name.is_empty(){return Ok(name.to_owned())}
+        }
+    }
+    Ok(d.name()?.trim().to_owned())
+}
 pub fn bus(d:&Device)->Option<u32>{
     match d.vendor_id().ok()? {
         0x10de=>d.pci_bus_id_nv().ok(),
@@ -698,7 +705,7 @@ pub fn profile_path(d:&Device,eproof:bool)->Option<std::path::PathBuf>{
     Some(dir.join("NonceFoundryMiner").join(format!("gpu-{:016x}.profile",key.finish())))
 }
 pub fn initialize(id:usize,d:&Device,eproof:bool,portable:bool,tune:bool,refresh:bool)->Result<(Gpu,Option<u32>)>{
-    println!("[GPU {id}] Checking {}",d.name()?);
+    println!("[GPU {id}] Checking {}",label(d)?);
     let path=if tune && !portable && d.vendor_id()?==0x10de {profile_path(d,eproof)}else{None};
     let g=Gpu::choose(d,eproof,portable,tune,path.as_deref(),refresh)?;
     println!("[GPU {id}] Ready  {}  WG {}",g.name,g.group);

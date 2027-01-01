@@ -220,7 +220,7 @@ pub fn run(args: &[String]) -> Result<()> {
     } else {
         let devices = crate::gpu::devices()?;
         let d = devices.get(id).context("GPU disconnected")?;
-        (d.name()?, crate::gpu::bus(d), d.vendor_id()? == 0x10de)
+        (crate::gpu::label(d)?, crate::gpu::bus(d), d.vendor_id()? == 0x10de)
     };
     let board = crate::rig::Board::new(
         vec![(id, name.clone(), bus, nv)],

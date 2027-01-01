@@ -1008,7 +1008,7 @@ async fn main() -> Result<()> {
             let devices =
                 gpu::devices().context("Check your OpenCL loader and AMD or NVIDIA driver")?;
             for (i, d) in devices.iter().enumerate() {
-                println!("[{i}] {}", d.name().unwrap_or_else(|_|"Unknown GPU".into()))
+                println!("[{i}] {}", gpu::label(d).unwrap_or_else(|_|"Unknown GPU".into()))
             }
             if list {
                 return Ok(());
