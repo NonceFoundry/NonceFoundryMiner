@@ -1,10 +1,10 @@
 # NonceFoundry Miner
 
-**v2.2.0** · [Windows x64][win] · [Linux x64][linux] · [HiveOS][hive] · [SHA256][sha]
+**v2.3.0** · [Windows x64][win] · [Linux x64][linux] · [HiveOS][hive] · [SHA256][sha]
 
 | Hardware | Coins |
 | --- | --- |
-| AMD or NVIDIA GPU | QTMC, ATHO, VNM, EPROOF |
+| AMD or NVIDIA GPU | IMN, QTMC, ATHO, VNM, EPROOF |
 | CPU | VARV, BI3, custom Yespower |
 
 Extract the archive and run the start file for your coin, such as `start_QTMC.bat` or `./start_QTMC.sh`. Enter your public wallet address when prompted.
@@ -33,6 +33,8 @@ Mine VARV with four CPU threads
 ```powershell
 .\noncefoundryminer.exe --coin VARV --threads 4
 ```
+
+Start Internet Money with **start_IMN** (PPLNS) or **start_IMN_SOLO** (SOLO). Enter your public IMN address and worker name. The first run builds a dataset on disk.
 
 Mine ATHO solo
 
@@ -69,6 +71,8 @@ Mine VARV with four CPU threads
 ./noncefoundryminer --coin VARV --threads 4
 ```
 
+Start Internet Money with **start_IMN** (PPLNS) or **start_IMN_SOLO** (SOLO). Enter your public IMN address and worker name. The first run builds a dataset on disk.
+
 Mine ATHO solo
 
 ```sh
@@ -104,7 +108,7 @@ coin=qtmc devices=0,1 intensity=90 dual=varv cpu-wallet=YOUR_VARV_ADDRESS thread
 
 [Setup](https://github.com/NonceFoundry/NonceFoundryMiner/blob/main/docs/setup.md) · [Dual mining](https://github.com/NonceFoundry/NonceFoundryMiner/blob/main/docs/setup.md#dual-mining) · [HiveOS setup](https://github.com/NonceFoundry/NonceFoundryMiner/blob/main/docs/setup.md#hiveos) · [Changelog](CHANGELOG.md)
 
-[win]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.2.0/NonceFoundryMiner-2.2.0-Windows-x64.zip
-[linux]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.2.0/NonceFoundryMiner-2.2.0-Linux-x64.tar.gz
-[hive]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.2.0/noncefoundryminer-2.2.0-HiveOS.tar.gz
-[sha]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.2.0/SHA256SUMS-2.2.0.txt
+[win]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.3.0/NonceFoundryMiner-2.3.0-Windows-x64.zip
+[linux]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.3.0/NonceFoundryMiner-2.3.0-Linux-x64.tar.gz
+[hive]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.3.0/noncefoundryminer-2.3.0-HiveOS.tar.gz
+[sha]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.3.0/SHA256SUMS-2.3.0.txt

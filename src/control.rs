@@ -256,6 +256,11 @@ fn config(v: Value) -> Result<Plan> {
     }
     for kind in ["gpu", "cpu"] {
         let Some(section) = v.get(kind) else { continue };
+        if section["coin"].as_str().is_some_and(|s|s.eq_ignore_ascii_case("imn")){
+            ensure!(kind=="gpu" && bench.is_none(),"IMN requires a GPU mining configuration");
+            p.jobs.push(crate::imn::config_args(section)?);
+            continue;
+        }
         let coin = section["coin"]
             .as_str()
             .and_then(crate::coin_by_name)

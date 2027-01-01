@@ -57,7 +57,7 @@ Each section accepts its own `pool` and `backup_pool`. Run `--check-config confi
 
 ## HiveOS
 
-Choose **Custom** in the Flight Sheet and paste the HiveOS archive URL from the [release](https://github.com/NonceFoundry/NonceFoundryMiner/releases/tag/v2.2.0) into **Installation URL**.
+Choose **Custom** in the Flight Sheet and paste the HiveOS archive URL from the [release](https://github.com/NonceFoundry/NonceFoundryMiner/releases/tag/v2.3.0) into **Installation URL**.
 
 | Field | QTMC example |
 | --- | --- |
@@ -84,11 +84,26 @@ Benchmarks use your hardware without connecting to a pool. Verify downloads agai
 
 ## Build from source
 
-Install stable Rust and the Visual Studio C++ Build Tools on Windows, or GCC, Make and Perl on Linux.
+Install Python 3.9+, stable Rust and the Visual Studio C++ Build Tools on Windows, or GCC, Make and Perl on Linux.
 
 ```sh
-cargo test --locked
-cargo build --release --locked
+python tools/build_private.py
 ```
 
-For a build without the developer fee, use `cargo build --release --locked --no-default-features`. For CUDA libraries, install the CUDA toolkit and run `cuda\build-windows.cmd` or `sh cuda/build-linux.sh`.
+For a build without the developer fee, use `python tools/build_private.py --no-default-features`. For CUDA libraries, install the CUDA toolkit and run `cuda\build-windows.cmd` or `sh cuda/build-linux.sh`.
+
+The build script remaps local paths, checks the executable and runs the release tests.
+Use Python 3 on Linux. Bare Cargo commands skip this protection.
+The package scripts check each archive before replacing the output.
+Run `python tests/release_local.py` on the three packages before publishing checksums.
+To check an individual executable or archive, run `python tools/release_privacy.py FILE`.
+
+## Internet Money (IMN)
+
+Use an OpenCL GPU. Allow several minutes and at least 5 GB of free disk space for the first dataset build.
+
+    noncefoundryminer --coin IMN --pool noncefoundry.online:19461 --address YOUR_IMN_ADDRESS --worker rig01 --device 0
+
+Use port 19461 for PPLNS or 19462 for SOLO. Run **noncefoundryminer --coin IMN --list-devices** to find the GPU index.
+
+In HiveOS use **%WAL%.%WORKER_NAME%**, the pool host and port above, and **coin=imn devices=0**. Use a single device index per flight sheet.

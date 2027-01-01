@@ -2,6 +2,8 @@ import sys, json, re, subprocess, tarfile, io
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root / "tools"))
+from release_privacy import staging
 src = Path(sys.argv[1]).resolve() if len(sys.argv)>1 else root / 'target' / 'cuda-rtx-linux'
 exe = src / 'noncefoundryminer'
 info = json.loads(subprocess.check_output([str(exe), '--list-coins']))
@@ -16,6 +18,15 @@ WALLET=""
 scripts = {}
 for item in info['coins']:
     name = item['symbol'].upper()
+    if name=="IMN":
+        for mode in ("PPLNS","SOLO"):
+            scripts["IMN"+("_SOLO" if mode=="SOLO" else "")]=header+f'''if [ -z "$WALLET" ]; then printf "Public IMN address: "; IFS= read -r WALLET; fi
+printf "Worker name [$WORKER]: "
+IFS= read -r RIG
+[ -n "$WALLET" ] || exit 1
+exec ./noncefoundryminer --coin IMN --worker "${{RIG:-$WORKER}}" --pool noncefoundry.online:{19462 if mode=="SOLO" else 19461} --address "$WALLET" "$@"
+'''
+        continue
     if name=="ATHO":
         for mode in ("PPLNS","SOLO"):
             scripts["ATHO"+("_SOLO" if mode=="SOLO" else "")]=header+f'''if [ -z "$WALLET" ]; then printf "Public ATHO address: "; IFS= read -r WALLET; fi
@@ -48,7 +59,7 @@ printf 'Personalization string (optional): '
 IFS= read -r key
 exec ./noncefoundryminer -a yespower --param-n "$n" --param-r "$r" --param-key "$key" --pool "$pool" --worker "$WORKER" --address "$WALLET" "$@"
 '''
-with tarfile.open(dest,'w:gz') as archive:
+with staging(dest) as tmp, tarfile.open(tmp,'w:gz') as archive:
     def add(name,data,mode):
         entry = tarfile.TarInfo('NonceFoundry/'+name)
         entry.mode = mode

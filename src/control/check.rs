@@ -24,6 +24,10 @@ pub(super) fn validate(p: &Plan, check_devices: bool) -> Result<()> {
     }
     for args in &p.jobs {
         let get = |key: &str| args.windows(2).find(|a| a[0] == key).map(|a| a[1].as_str());
+        if args[1]=="imn" {
+            if check_devices {crate::imn::check_device(get("--device").unwrap_or("0").parse()?)?;}
+            continue;
+        }
         let coin = crate::coin_by_name(&args[1]).context("Unknown coin")?;
         ensure!(
             !(get("--bench").is_some() && get("--seconds").is_some()),

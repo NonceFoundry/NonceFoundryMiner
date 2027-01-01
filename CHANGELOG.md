@@ -1,3 +1,10 @@
+# 2.3.0
+
+- Mine Internet Money (IMN) on OpenCL GPUs with separate PPLNS and SOLO launchers.
+- Verify the NonceFoundry IMN mainnet genesis and check GPU results against the CPU.
+- Cache the Hallmark dataset between runs and report IMN shares in HiveOS.
+- Check release archives for local build paths before publishing.
+
 # 2.2.0
 
 - ATHO now picks up new blocks faster on pools with live notifications.

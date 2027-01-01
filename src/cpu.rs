@@ -398,6 +398,10 @@ impl Miner {
                     .name(format!("yespower-{index}"))
                     .spawn(move || {
                         bind_worker(worker_mask(mask, index));
+                        let duty = std::env::var("NFM_CPU_DUTY").ok()
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .filter(|n| (1..=100).contains(n)).unwrap_or(100);
+                        let mut slice = std::time::Instant::now();
                         let mut generation = None;
                         let mut header = [0u8; 80];
                         let mut cursor = 0u64;
@@ -481,6 +485,16 @@ impl Miner {
                             }
                             cursor += 1;
                             hashes.fetch_add(1, Ordering::Release);
+                            drop(guard);
+                            if duty < 100 {
+                                let busy = slice.elapsed();
+                                if busy >= std::time::Duration::from_millis(20) {
+                                    let rest = busy.min(std::time::Duration::from_millis(100))
+                                        .mul_f64((100 - duty) as f64 / duty as f64);
+                                    std::thread::sleep(rest);
+                                    slice = std::time::Instant::now();
+                                }
+                            }
                         }
                     })?,
             );

@@ -1,6 +1,6 @@
 [package]
 name = "noncefoundryminer"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -10,6 +10,11 @@ default = ["dev-fee", "cuda"]
 dev-fee = []
 
 [dependencies]
+rand = "0.8"
+serde = {version="1",features=["derive"]}
+ureq = {version="2",default-features=false,features=["json"]}
+imoney-core = {git="https://gitlab.com/internet-money-network/imoney.git",rev="ede08471d7e663676e88a5e3448329481fb57e2a"}
+imoney-pow = {git="https://gitlab.com/internet-money-network/imoney.git",rev="ede08471d7e663676e88a5e3448329481fb57e2a"}
 clap = {version="4",features=["derive"]}
 groestl = "0.10.1"
 dlopen2 = "0.9"

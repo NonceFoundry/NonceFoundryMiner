@@ -382,6 +382,7 @@ async fn session(
     ));
     let mut target = None;
     let mut job = Value::Null;
+    let mut pool_paused = false;
     let mut loaded_target = None;
 
     let mut weight = 0f64;
@@ -393,10 +394,12 @@ async fn session(
         if remaining == 0 && pending.is_empty() {
             break;
         }
-        if let Some(params) = ranges.prepare(remaining, &mut seq)? {
-            send(&mut w, seq, "next_range", params).await?;
+        if !pool_paused {
+            if let Some(params) = ranges.prepare(remaining, &mut seq)? {
+                send(&mut w, seq, "next_range", params).await?;
+            }
         }
-        let paused = stats.gpu_pause();
+        let paused = if pool_paused { Some("Waiting for pool work") } else { stats.gpu_pause() };
         let ready = paused.is_none() && remaining > 0 && ranges.offset < RANGE && pending.len() < 64;
         stats.show(
             &g.name,
@@ -442,6 +445,11 @@ async fn session(
             }
             let a = &msg["params"];
             match msg["method"].as_str() {
+                Some("mining.pause") => {
+                    if !pool_paused { stats.event("Pool paused, waiting for work"); }
+                    pool_paused = true;
+                    job = Value::Null;
+                }
                 Some("mining.set_target") => {
                     let t = word(&a[0])?;
                     ensure!(
@@ -456,6 +464,7 @@ async fn session(
                     g.load(gpu::Work::Qtmc(p), t).context(gpu::Failure)?;
                     weight = 2f64.powi(256) / (t.iter().fold(0., |v, b| v * 256. + *b as f64) + 1.);
                     loaded_target = Some(t);
+                    pool_paused = false;
                     ranges.reset(&a[0]);
                     job = a.clone();
                     stats.jobs += 1;
@@ -731,6 +740,9 @@ fn coin_by_name(name: &str) -> Option<pool::Coin> {
         .map(|c| **c)
 }
 
+mod imn;
+mod power;
+mod efficiency;
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     let mut selection: Option<String> = None;
@@ -739,6 +751,12 @@ async fn main() -> Result<()> {
     let mut retries = 1u32;
     let mut pause = 5u64;
     let Some(raw)=control::prepare()? else{return Ok(())};
+    if let Some(i)=raw.windows(2).position(|a|matches!(a[0].as_str(),"--coin"|"-a"|"--algo") && a[1].eq_ignore_ascii_case("imn")){
+        let mut cli=raw;
+        cli.drain(i..i+2);
+        cli.insert(0,"noncefoundryminer --coin imn".into());
+        return imn::launch(cli);
+    }
     if let Some(i)=raw.windows(2).position(|a|matches!(a[0].as_str(),"--coin"|"-a"|"--algo") && a[1].eq_ignore_ascii_case("atho")){
         let mut cli=raw;
         cli.drain(i..i+2);
@@ -773,7 +791,7 @@ async fn main() -> Result<()> {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--list-coins" => {
-                let coins: Vec<_> = pool::COINS.iter().map(|coin| {
+                let mut coins: Vec<_> = pool::COINS.iter().map(|coin| {
                     let mut row=json!({"symbol":coin.symbol,"pool":coin.default_pool,"cpu":coin.cpu()});
                     if coin.algo==pool::Algo::Atho {
                         row["modes"]=json!(["PPLNS","SOLO"]);
@@ -781,12 +799,13 @@ async fn main() -> Result<()> {
                     }
                     row
                 }).collect();
+                coins.push(json!({"symbol":"imn","cpu":false,"pool":"noncefoundry.online:19461","solo_pool":"noncefoundry.online:19462","protocol":"stratum+tcp","modes":["PPLNS","SOLO"],"requires_pool":true}));
                 println!("{}", json!({"version": env!("CARGO_PKG_VERSION"), "coins": coins}));
                 return Ok(());
             }
             "--version" | "-V" => {
                 println!(
-                    "NonceFoundry Miner v{} | qtmc, eproof, atho, vnm (GPU), varv, bi3, yespower (CPU) | dev fee {}",
+                    "NonceFoundry Miner v{} | qtmc, eproof, atho, vnm, imn (GPU), varv, bi3, yespower (CPU) | dev fee {}",
                     env!("CARGO_PKG_VERSION"),
                     pool::FEE_POLICY
                 );
@@ -854,7 +873,7 @@ async fn main() -> Result<()> {
                 println!("NonceFoundry Miner\n\
                     noncefoundryminer (--coin COIN | -a ALGO) --address ADDRESS [--worker NAME] [-o HOST:PORT] [options]\n\n\
                     Algorithms\n  qtmc      QTMC on AMD / NVIDIA GPU (CUDA / OpenCL), qtmc/1, TLS by default\n  \
-                    eproof    EPROOF on AMD / NVIDIA GPU (OpenCL), HTTP pool protocol, no dev fee\n  \
+                    imn       IMN Hallmark OpenCL, --coin IMN --help\n  eproof    EPROOF on AMD / NVIDIA GPU (OpenCL), HTTP pool protocol, no dev fee\n  \
                     varv      VARV Yespower on CPU, Stratum V1\n  bi3       BI3 Yespower on CPU, Stratum V1\n  \
                     yespower  Custom Yespower 1.0 (external pools: 1% via VARV 2048/8 or BI3 2048/32, otherwise 0%): --param-n N --param-r R [--param-key KEY] -o HOST:PORT\n\n\
                     ATHO --coin ATHO --pool tls://noncefoundry.online:19511 --address ADDRESS --mode PPLNS|SOLO --device 0 [--until-block]\n\

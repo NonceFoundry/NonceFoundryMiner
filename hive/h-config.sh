@@ -49,16 +49,29 @@ nfm_config() {
     done
     algo=${algo:-qtmc}
     case "$algo" in
+        imn) pattern='^imn:q[a-z0-9]{58}$'
+            [[ $atho_mode == SOLO ]] && pool=${pool:-noncefoundry.online:19462}
+            pool=${pool:-noncefoundry.online:19461} ;;
         atho) pattern='^A[a-zA-Z0-9]{52}$'; pool=${pool:-tls://noncefoundry.online:19511} ;;
         vnm) pattern='^[tV][1-9A-HJ-NP-Za-km-z]{32,34}$'; pool=${pool:-stratum+tcp://noncefoundry.online:19501} ;;
         qtmc) pattern='^qtmc1[0-9a-f]{40}$'; pool=${pool:-noncefoundry.online:3443} ;;
         eproof) pattern='^t?ep[0-9a-f]{72}$'; pool=${pool:-stratum+tcp://noncefoundry.online:19441} ;;
         varv) pattern='^big1q[02-9ac-hj-np-z]{38}([02-9ac-hj-np-z]{20})?$'; pool=${pool:-stratum+tcp://noncefoundry.online:19421} ;;
         bi3) pattern='^bi31q[02-9ac-hj-np-z]{38}([02-9ac-hj-np-z]{20})?$'; pool=${pool:-stratum+tcp://noncefoundry.online:19431} ;;
-        *) echo "Unsupported algo=$algo. Use atho, qtmc, eproof, vnm, varv or bi3." >&2; return 1 ;;
+        *) echo "Unsupported algo=$algo. Use imn, atho, qtmc, eproof, vnm, varv or bi3." >&2; return 1 ;;
     esac
     [[ $wallet =~ $pattern ]] || { echo "Expected %WAL%.%WORKER_NAME% with a ${algo^^} address" >&2; return 1; }
     rig=${rig//[^a-zA-Z0-9_-]/_}
+    if [[ $algo == imn ]]; then
+        [[ $pool =~ ^(stratum\+tcp://)?noncefoundry\.online:1946[12]$ ]] || return 1
+        [[ $atho_mode != SOLO || $pool == *:19462 ]] || return 1
+        [[ -z $dual$threads$backup$backend$batch$watchdog$intensity$high$low$second$secondary$cpu_backup$retries$pause$failback && ${#args[@]} == 0 ]] || return 1
+        [[ $list != all ]] || list=0
+        [[ $list =~ ^[0-9]+$ ]] || return 1
+        tmp=$(mktemp "$CUSTOM_CONFIG_FILENAME.XXXXXX") || return 1
+        printf '%s\n' "$wallet" "${rig:0:24}" "$pool" imn --coin imn --device "$list" >"$tmp" && mv -f "$tmp" "$CUSTOM_CONFIG_FILENAME"
+        return $?
+    fi
     if [[ $algo == atho ]]; then
         [[ $pool =~ ^tls://[a-zA-Z0-9.-]+:[0-9]{1,5}$ && -z $batch ]] || return 1
         [[ -z $backup || $backup == tls://* ]] || return 1

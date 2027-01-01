@@ -1,4 +1,20 @@
 fn main() {
+    println!("cargo:rerun-if-changed=vendor/adlx");
+    println!("cargo:rerun-if-changed=src/board.cpp");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        cc::Build::new()
+            .cpp(true)
+            .include("vendor/adlx")
+            .warnings(false)
+            .flag_if_supported("/std:c++17")
+            .flag_if_supported("/EHsc")
+            .files([
+                "vendor/adlx/SDK/ADLXHelper/Windows/Cpp/ADLXHelper.cpp",
+                "vendor/adlx/SDK/Platform/Windows/WinAPIs.cpp",
+                "src/board.cpp",
+            ])
+            .compile("nfm_board");
+    }
     println!("cargo:rerun-if-changed=vendor/yespower");
     let mut base = cc::Build::new();
     base.include("vendor/yespower").flag_if_supported("/std:c11").opt_level(3);

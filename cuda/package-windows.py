@@ -5,6 +5,8 @@ import subprocess
 import zipfile
 
 root = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root / "tools"))
+from release_privacy import staging
 base = Path(sys.argv[1]).resolve() if len(sys.argv)>1 else root / "target" / "cuda-rtx-win"
 exe = base / "noncefoundryminer.exe"
 catalog = json.loads(subprocess.check_output([str(exe), "--list-coins"]))
@@ -59,6 +61,25 @@ if not defined PARAM_KEY set /p "PARAM_KEY=Personalization string (optional): "
     assets['start_'+coin+'.bat']=bat.replace('\n','\r\n').encode('ascii')
 
 for item in catalog["coins"]:
+    if item["symbol"]=="imn":
+        for mode in ("PPLNS","SOLO"):
+            name="start_IMN"+("_SOLO" if mode=="SOLO" else "")+".bat"
+            launcher_text=f"""@echo off
+setlocal DisableDelayedExpansion
+cd /d "%~dp0"
+set "WALLET="
+if not defined WALLET set /p "WALLET=Public IMN address: "
+set "RIG=rig01"
+set /p "RIG=Worker name [rig01]: "
+if not defined WALLET exit /b 1
+setlocal EnableDelayedExpansion
+".\\noncefoundryminer.exe" --coin IMN --pool noncefoundry.online:{19462 if mode=="SOLO" else 19461} --address "!WALLET!" --worker "!RIG!" --device 0
+set "RC=!errorlevel!"
+pause
+exit /b !RC!
+"""
+            assets[name]=launcher_text.replace("\n","\r\n").encode("ascii")
+        continue
     if item["symbol"]=="atho":
         for mode in ("PPLNS","SOLO"):
             name="start_ATHO"+("_SOLO" if mode=="SOLO" else "")+".bat"
@@ -94,7 +115,7 @@ for name, flags in {"diagnostics":"--diagnostics", "benchmark":"--bench-all 15 -
     assets[name+".bat"] = (f'@echo off\nsetlocal\ncd /d "%~dp0"\nnoncefoundryminer.exe {flags}\n'
                            'set "RC=%errorlevel%"\npause\nexit /b %RC%\n').replace('\n','\r\n').encode()
 
-with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as archive:
+with staging(dest) as tmp, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as archive:
     for name, data in assets.items():
         archive.writestr(name, data)
 print(dest)

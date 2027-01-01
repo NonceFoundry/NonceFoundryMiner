@@ -14,7 +14,7 @@ if [[ ${cfg[0]} == "{"* ]]; then
     exec ./noncefoundryminer --config "$CUSTOM_CONFIG_FILENAME" > >(tee -a "$CUSTOM_LOG_BASENAME.log") 2>&1
 fi
 args=(--address "${cfg[0]}" --worker "${cfg[1]}" --pool "${cfg[2]}" "${cfg[@]:4}")
-if [[ ${cfg[3]} != cpu ]]; then
+if [[ ${cfg[3]} != cpu && ${cfg[3]} != imn ]]; then
     args+=(--devices "${cfg[3]}")
 fi
 exec ./noncefoundryminer "${args[@]}" > >(tee -a "$CUSTOM_LOG_BASENAME.log") 2>&1

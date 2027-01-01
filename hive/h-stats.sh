@@ -33,7 +33,7 @@ qtmc_stats() {
       (.[0].kind=="CPU") as $cpu |
       {hs:(if $cpu then map((.hps//0)/1000) else map(.mhs) end),hs_units:(if $cpu then "khs" else "mhs" end),
        temp:(if $cpu then [] else sensor("temp") end),fan:(if $cpu then [] else sensor("fan") end),
-       uptime:(map(.up)|min),ver:"2.2.0",algo:(.[0].algo//"qtmc"),ar:[(map(.good)|add),(map(.bad)|add)]}
+       uptime:(map(.up)|min),ver:"2.3.0",algo:(.[0].algo//"qtmc"),ar:[(map(.good)|add),(map(.bad)|add)]}
        + {stale:(map(.stale//0)|add),rejected:(map(.bad-(.stale//0))|add),latency_ms:map(.latency_ms//0)}
        + (if ($cpu|not) and all(.[]; .bus!=null) then {bus_numbers:map(.bus)} else {} end)
        + (if ($cpu|not) and ($cpus|length)>0 then

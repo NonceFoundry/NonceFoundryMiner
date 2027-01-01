@@ -32,7 +32,7 @@ for gpu in qtmc eproof vnm atho; do
         echo "{\"kind\":\"GPU\",\"algo\":\"$gpu\",\"idx\":0,\"bus\":3,\"mhs\":123,\"good\":9,\"bad\":3,\"stale\":2,\"latency_ms\":17,\"up\":110}" > "$d/gpu-0.json"
         echo "{\"kind\":\"CPU\",\"algo\":\"$cpu\",\"hps\":2400,\"good\":12,\"bad\":4,\"stale\":1,\"latency_ms\":31,\"up\":115}" > "$d/cpu-0.json"
         source "$d/stats.sh"
-        jq -e --arg g "$gpu" --arg c "$cpu" '.algo==$g and .algo2==$c and .ver=="2.2.0" and .ar==[9,3] and .ar2==[12,4] and .stale==2 and .rejected==1 and .stale2==1 and .rejected2==3 and .latency_ms==[17] and .latency_ms2==[31] and .temp==[61]' <<< "$stats" >/dev/null
+        jq -e --arg g "$gpu" --arg c "$cpu" '.algo==$g and .algo2==$c and .ver=="2.3.0" and .ar==[9,3] and .ar2==[12,4] and .stale==2 and .rejected==1 and .stale2==1 and .rejected2==3 and .latency_ms==[17] and .latency_ms2==[31] and .temp==[61]' <<< "$stats" >/dev/null
         [[ $khs == 123000 && $khs2 == 2.4 ]]
         echo "PASS $gpu + $cpu"
     done
