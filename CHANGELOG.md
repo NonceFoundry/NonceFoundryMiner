@@ -1,3 +1,9 @@
+# 2.3.2
+
+- Fixed IMN on NVIDIA cards that stopped with CL_INVALID_BUFFER_SIZE. The dataset is now split to fit the driver's buffer limit.
+- IMN is about 10% faster on Radeon RX 9070 XT.
+- AMD cards show their retail name instead of a chip code such as gfx1032.
+
 # 2.3.1
 
 - IMN builds its dataset on the GPU in seconds. It no longer needs 4.6 GB of RAM per card or a cache file on disk.

@@ -167,11 +167,60 @@ fn gpu_devices() -> Result<Vec<Device>, Error> {
     Ok(devices)
 }
 
+/// The dataset in the card's memory. Drivers limit the size of one buffer, on NVIDIA to about
+/// a quarter of the memory, so it may take several.
+struct Dataset {
+    parts: Vec<Buffer<cl_uint>>,
+    /// Items in every part but the last, as a power of two.
+    bits: u32,
+}
+
+impl Dataset {
+    /// Picks the largest parts the card allows. Returns their size in bits and their number.
+    fn layout(items: usize, max_bytes: u64) -> Result<(u32, usize), Error> {
+        if items as u64 * 128 <= max_bytes {
+            return Ok((31, 1));
+        }
+        (PART_ITEMS.trailing_zeros()..31)
+            .rev()
+            .find(|&bits| 128u64 << bits <= max_bytes)
+            .map(|bits| (bits, items.div_ceil(1 << bits)))
+            .filter(|&(_, parts)| parts <= 5)
+            .ok_or_else(|| format!("the card allows buffers of only {} MB", max_bytes >> 20).into())
+    }
+
+    fn create(context: &Context, items: usize, bits: u32, parts: usize) -> Result<Self, Error> {
+        let parts = (0..parts)
+            .map(|i| {
+                let first = i << bits;
+                let words = (items - first).min(1 << bits) * 32;
+                // SAFETY: created without a host pointer
+                unsafe { Buffer::create(context, CL_MEM_READ_WRITE, words, ptr::null_mut()) }
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self { parts, bits })
+    }
+
+    /// The part holding an item, and the item's place in it.
+    fn locate(&self, item: usize) -> (usize, usize) {
+        (item >> self.bits, item & ((1 << self.bits) - 1))
+    }
+
+    /// Writes items that lie within one part.
+    fn write(&mut self, queue: &CommandQueue, first: usize, words: &[u32]) -> Result<(), Error> {
+        let (part, at) = self.locate(first);
+        // SAFETY: the offset is in bytes. Callers write at most PART_ITEMS aligned items, which
+        // never cross into the next part, and the write is blocking.
+        unsafe { queue.enqueue_write_buffer(&mut self.parts[part], CL_BLOCKING, at * 128, words, &[])?; }
+        Ok(())
+    }
+}
+
 /// A graphics card holding the dataset and ready to search nonces.
 struct GpuSearcher {
     queue: CommandQueue,
     kernel: Kernel,
-    dataset: Buffer<cl_uint>,
+    dataset: Dataset,
     dataset_items: cl_uint,
     header: Buffer<cl_uint>,
     target: Buffer<cl_uint>,
@@ -203,9 +252,11 @@ impl GpuSearcher {
                 let mut shown = 0;
                 // Short runs keep the display responsive and let the watchdog see progress
                 for start in (0..total).step_by(BUILD_BATCH) {
+                    let (part, _) = dataset.locate(start / 2);
                     ExecuteKernel::new(&kernel)
                         .set_arg(&light)
-                        .set_arg(&*dataset)
+                        .set_arg(&dataset.parts[part])
+                        .set_arg(&((part << dataset.bits) as cl_uint).wrapping_mul(2))
                         .set_global_work_offset(start)
                         .set_global_work_size(BUILD_BATCH.min(total - start))
                         .enqueue_nd_range(queue)?;
@@ -231,8 +282,7 @@ impl GpuSearcher {
                 let part = &mut part[..(items - first).min(CPU_PART)];
                 fishhash::fill(cache, first, part);
                 let flat = part.as_flattened();
-                // SAFETY: the offset is in bytes and the part ends inside the dataset.
-                unsafe { queue.enqueue_write_buffer(dataset, CL_BLOCKING, first * 128, flat, &[])?; }
+                dataset.write(queue, first, flat)?;
                 if let Some(Err(e)) = keep.as_mut().map(|file| file.write_all(as_bytes(flat))) {
                     eprintln!("[-] Could not keep the dataset on disk: {e}");
                     keep = None;
@@ -248,9 +298,7 @@ impl GpuSearcher {
         Self::upload(device, words, |_, queue, dataset| {
             stream_words(&mut file, words, |offset, chunk| {
                 crate::control::alive();
-                // SAFETY: the offset is in bytes. Blocking writes finish before buffer reuse.
-                unsafe { queue.enqueue_write_buffer(dataset, CL_BLOCKING, offset, chunk, &[])?; }
-                Ok(())
+                dataset.write(queue, offset / 128, chunk)
             })
         })
     }
@@ -258,17 +306,28 @@ impl GpuSearcher {
     fn upload(
         device: &Device,
         words: usize,
-        fill: impl FnOnce(&Context, &CommandQueue, &mut Buffer<cl_uint>) -> Result<(), Error>,
+        fill: impl FnOnce(&Context, &CommandQueue, &mut Dataset) -> Result<(), Error>,
     ) -> Result<Self, Error> {
         let context = Context::from_device(device)?;
         let queue = CommandQueue::create_default(&context, 0)?;
         // The dataset size is fixed for a network, and a kernel compiled with it as a constant
         // divides by it far faster than one handed it at run time
-        let options = format!("-D DATASET_ITEMS={}u", words / 32);
-        let compile = |flags: &str| Program::create_and_build_from_source(&context, KERNEL_SOURCE, flags);
+        let items = words / 32;
         let rdna4 = device.vendor_id().ok() == Some(0x1002)
-            && device.name().is_ok_and(|name| name.trim() == "gfx1201")
-            && words / 32 <= (u32::MAX as usize / 8);
+            && device.name().is_ok_and(|name| name.trim() == "gfx1201");
+        // Lets the split layout be tested on cards that do not need it
+        let limit = match std::env::var("NFM_MAX_BUFFER_MB").ok().and_then(|mb| mb.parse::<u64>().ok()) {
+            Some(mb) => mb << 20,
+            // The RX 9070 XT is about 10% faster with 2 GB buffers
+            None if rdna4 => device.max_mem_alloc_size()?.min(2 << 30),
+            None => device.max_mem_alloc_size()?,
+        };
+        let (bits, parts) = Dataset::layout(items, limit)?;
+        if parts > 1 {
+            println!("[*] Dataset split into {parts} buffers");
+        }
+        let options = format!("-D DATASET_ITEMS={items}u -D PARTS={parts} -D PART_BITS={bits}");
+        let compile = |flags: &str| Program::create_and_build_from_source(&context, KERNEL_SOURCE, flags);
         let program = if rdna4 {
             match compile(&format!("{options} -D IMN_RDNA4")) {
                 Ok(program) => {
@@ -288,8 +347,7 @@ impl GpuSearcher {
         // SAFETY: each buffer is created with no host pointer and written from a slice of
         // exactly the length it was created with.
         let (dataset, header, target, results) = unsafe {
-            let mut dataset =
-                Buffer::<cl_uint>::create(&context, CL_MEM_READ_WRITE, words, ptr::null_mut())?;
+            let mut dataset = Dataset::create(&context, items, bits, parts)?;
             fill(&context, &queue, &mut dataset)?;
             let header = Buffer::<cl_uint>::create(&context, CL_MEM_READ_ONLY, 8, ptr::null_mut())?;
             let target = Buffer::<cl_uint>::create(&context, CL_MEM_READ_ONLY, 8, ptr::null_mut())?;
@@ -391,9 +449,11 @@ impl GpuSearcher {
         // SAFETY: the arguments match the kernel's parameters in order and type, and the
         // results buffer is as long as `found`.
         unsafe {
-            ExecuteKernel::new(&self.kernel)
-                .set_arg(&self.dataset)
-                .set_arg(&self.dataset_items)
+            let mut run = ExecuteKernel::new(&self.kernel);
+            for part in &self.dataset.parts {
+                run.set_arg(part);
+            }
+            run.set_arg(&self.dataset_items)
                 .set_arg(&self.header)
                 .set_arg(&(start_nonce as cl_ulong))
                 .set_arg(&self.target)
@@ -673,7 +733,7 @@ fn as_bytes(flat: &[u32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(flat.as_ptr().cast::<u8>(), std::mem::size_of_val(flat)) }
 }
 
-const UPLOAD_WORDS: usize = 8 * 1024 * 1024;
+const UPLOAD_WORDS: usize = PART_ITEMS * 32;
 
 fn stream_words(
     reader: &mut impl Read,
@@ -704,8 +764,10 @@ fn open_cache(path: &PathBuf, params: PowParams) -> Option<(std::fs::File, usize
 
 /// Half items the card computes per run.
 const BUILD_BATCH: usize = 1 << 18;
+/// Items copied to the card at a time. Parts of a split dataset are a multiple of this.
+const PART_ITEMS: usize = 1 << 18;
 /// Items the CPU computes before copying them to the card (32 MB).
-const CPU_PART: usize = 1 << 18;
+const CPU_PART: usize = PART_ITEMS;
 
 fn progress(done: usize, total: usize, shown: &mut usize) {
     crate::control::alive();
@@ -1597,6 +1659,19 @@ mod upload_tests {
             Ok(())
         }).unwrap();
         assert_eq!(sizes, [(0, UPLOAD_WORDS, 0), (UPLOAD_WORDS * 4, 1, 0x04030201)]);
+    }
+
+    #[test]
+    fn dataset_layout_follows_the_buffer_limit() {
+        let items = PowParams::mainnet().dataset_items as usize;
+        let layout = |mb: u64| Dataset::layout(items, mb << 20).ok();
+        assert_eq!(layout(13_000), Some((31, 1)));
+        assert_eq!(layout(4_096), Some((25, 2))); // 16 GB NVIDIA
+        assert_eq!(layout(3_072), Some((24, 3))); // 12 GB
+        assert_eq!(layout(2_048), Some((24, 3))); // 8 GB
+        assert_eq!(layout(2_047), Some((23, 5)));
+        assert_eq!(layout(1_536), Some((23, 5))); // 6 GB
+        assert_eq!(layout(1_000), None);
     }
 
     #[test]

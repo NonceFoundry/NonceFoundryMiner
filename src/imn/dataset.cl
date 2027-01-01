@@ -48,7 +48,8 @@ static uint16 keccak512(uint16 words)
 #define PARENT(j, word) \
     mix = (mix * FNV_PRIME) ^ cache[(((seed ^ (i + j)) * FNV_PRIME) ^ mix.word) % CACHE_ITEMS];
 
-__kernel void build(__global const uint16 *cache, __global uint16 *dataset)
+// dataset is the part whose first half item is `base`.
+__kernel void build(__global const uint16 *cache, __global uint16 *dataset, const uint base)
 {
     const uint seed = (uint)get_global_id(0);
     uint16 mix = cache[seed % CACHE_ITEMS];
@@ -60,5 +61,5 @@ __kernel void build(__global const uint16 *cache, __global uint16 *dataset)
         PARENT(8, s8) PARENT(9, s9) PARENT(10, sa) PARENT(11, sb)
         PARENT(12, sc) PARENT(13, sd) PARENT(14, se) PARENT(15, sf)
     }
-    dataset[seed] = keccak512(mix);
+    dataset[seed - base] = keccak512(mix);
 }

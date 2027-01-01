@@ -18,6 +18,32 @@
 #define DATASET_ITEMS dataset_items
 #endif
 
+// Drivers limit the size of one buffer, on NVIDIA to about a quarter of the memory, so the
+// dataset may be spread over up to five buffers of 2^PART_BITS items.
+#ifndef PARTS
+#define PARTS 1
+#endif
+#if PARTS == 1
+#define ITEM(i) (dataset + (ulong)(i) * 8)
+#else
+static __global const ulong2 *part_of(__global const ulong2 *p0, __global const ulong2 *p1,
+    __global const ulong2 *p2, __global const ulong2 *p3, __global const ulong2 *p4, uint i)
+{
+    uint n = i >> PART_BITS;
+    __global const ulong2 *p = n == 0 ? p0 : n == 1 ? p1 : n == 2 ? p2 : n == 3 ? p3 : p4;
+    return p + (ulong)(i & ((1u << PART_BITS) - 1u)) * 8;
+}
+#if PARTS == 2
+#define ITEM(i) part_of(dataset, dataset1, dataset1, dataset1, dataset1, i)
+#elif PARTS == 3
+#define ITEM(i) part_of(dataset, dataset1, dataset2, dataset2, dataset2, i)
+#elif PARTS == 4
+#define ITEM(i) part_of(dataset, dataset1, dataset2, dataset3, dataset3, i)
+#else
+#define ITEM(i) part_of(dataset, dataset1, dataset2, dataset3, dataset4, i)
+#endif
+#endif
+
 #define CHUNK_START 1u
 #define CHUNK_END 2u
 #define ROOT 8u
@@ -84,7 +110,19 @@ static inline uint swap32(uint x)
 // header:   the 8 words of the block's pre-proof-of-work hash (little-endian words of its bytes)
 // target:   8 words, most significant first (big-endian words of the 32 target bytes)
 // results:  [0] = number of nonces found, then (low, high) word pairs for up to MAX_RESULTS
-__kernel void search(__global const uint *dataset,
+__kernel void search(__global const ulong2 *dataset,
+#if PARTS > 1
+                     __global const ulong2 *dataset1,
+#endif
+#if PARTS > 2
+                     __global const ulong2 *dataset2,
+#endif
+#if PARTS > 3
+                     __global const ulong2 *dataset3,
+#endif
+#if PARTS > 4
+                     __global const ulong2 *dataset4,
+#endif
                      const uint dataset_items,
                      __global const uint *header,
                      const ulong start_nonce,
@@ -110,21 +148,20 @@ __kernel void search(__global const uint *dataset,
     __local uint shared[2][64];
     ulong2 m=(ulong2)(as_ulong((uint2)(seed[(lane*4)%16],seed[(lane*4+1)%16])),
                       as_ulong((uint2)(seed[(lane*4+2)%16],seed[(lane*4+3)%16])));
-    __global const ulong2 *items=(__global const ulong2*)dataset;
     for(uint r=0;r<NUM_DATASET_ACCESSES;r++){
 #ifdef IMN_RDNA4
         // Exchange item indices within each eight-lane team without a group barrier.
-        uint offset = ((uint)m.x % DATASET_ITEMS) * 8u;
+        uint offset = ((uint)m.x % DATASET_ITEMS);
         uint src = base << 2;
-        ulong2 a = items[__builtin_amdgcn_ds_bpermute(src, offset) + lane];
-        ulong2 b = items[__builtin_amdgcn_ds_bpermute(src + 4, offset) + lane];
-        ulong2 c = items[__builtin_amdgcn_ds_bpermute(src + 8, offset) + lane];
+        ulong2 a = ITEM((uint)__builtin_amdgcn_ds_bpermute(src, offset))[lane];
+        ulong2 b = ITEM((uint)__builtin_amdgcn_ds_bpermute(src + 4, offset))[lane];
+        ulong2 c = ITEM((uint)__builtin_amdgcn_ds_bpermute(src + 8, offset))[lane];
 #else
         shared[r&1][tid]=(uint)m.x;
         barrier(CLK_LOCAL_MEM_FENCE);
-        ulong2 a=items[(ulong)(shared[r&1][base]%DATASET_ITEMS)*8+lane];
-        ulong2 b=items[(ulong)(shared[r&1][base+1]%DATASET_ITEMS)*8+lane];
-        ulong2 c=items[(ulong)(shared[r&1][base+2]%DATASET_ITEMS)*8+lane];
+        ulong2 a=ITEM(shared[r&1][base]%DATASET_ITEMS)[lane];
+        ulong2 b=ITEM(shared[r&1][base+1]%DATASET_ITEMS)[lane];
+        ulong2 c=ITEM(shared[r&1][base+2]%DATASET_ITEMS)[lane];
 #endif
         m=a*as_ulong2((as_uint4(m)*0x01000193u)^as_uint4(b))+(m^c);
     }

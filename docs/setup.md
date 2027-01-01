@@ -58,7 +58,7 @@ Each section accepts its own `pool` and `backup_pool`. Run `--check-config confi
 
 ## HiveOS
 
-Choose **Custom** in the Flight Sheet and paste the HiveOS archive URL from the [release](https://github.com/NonceFoundry/NonceFoundryMiner/releases/tag/v2.3.1) into **Installation URL**.
+Choose **Custom** in the Flight Sheet and paste the HiveOS archive URL from the [release](https://github.com/NonceFoundry/NonceFoundryMiner/releases/tag/v2.3.2) into **Installation URL**.
 
 | Field | QTMC example |
 | --- | --- |
