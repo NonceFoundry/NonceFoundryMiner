@@ -66,6 +66,27 @@ struct Args {
     benchmark_seconds: u64,
 }
 // SHA3-384 absorbs three complete 104-byte blocks before the nonce-bearing tail.
+/// Nonces per launch. Grows until a launch takes about 20 ms, so that a busy CPU, slow to
+/// start the next one, costs little.
+struct Batch(usize);
+impl Default for Batch {
+    fn default() -> Self {
+        Self(1 << 23)
+    }
+}
+impl Batch {
+    /// A launch reports one share at most, so it stays well below the nonces a share takes.
+    fn size(&self, target: &[u8]) -> usize {
+        let top = u64::from_be_bytes(target[..8].try_into().unwrap());
+        let expected = u64::MAX / top.max(1);
+        self.0.min(1 << (expected / 32).max(1 << 16).ilog2())
+    }
+    fn adapt(&mut self, size: usize, busy: Duration) {
+        if size == self.0 && busy < Duration::from_millis(20) && size < 1 << 26 {
+            self.0 *= 2;
+        }
+    }
+}
 fn prepare(header: &[u8], target: &[u8]) -> Result<[u64; 31]> {
     ensure!(
         header.len() == 323 && target.len() == 48,
@@ -182,6 +203,7 @@ impl Panel {
             board.clone(),
         )));
         stats.direct_blocks = Some(0);
+        stats.audit.paying = stats.fee_recipient.is_some();
         stats.print_every = Duration::from_secs(args.print_time);
         Ok(Self { stats, board, name })
     }
@@ -267,19 +289,20 @@ pub fn launch(cli: Vec<String>) -> Result<()> {
     );
     let ctx = Context::from_device(d)?;
     let queue = CommandQueue::create_default(&ctx, 0)?;
-    let build =
-        |flags| Program::create_and_build_from_source(&ctx, include_str!("../search.cl"), flags);
-    let amd = d.name()? == "gfx1201"
-        && d.extensions()?
+    let build = |source, flags| Program::create_and_build_from_source(&ctx, source, flags);
+    let vendor = match d.vendor_id()? {
+        0x1002 if d
+            .extensions()?
             .split_whitespace()
-            .any(|e| e == "cl_amd_media_ops");
-    let fast = amd
-        .then(|| build("-DATHO -DUSE_AMD -DSPLIT_LAST -DATHO_SHORT").ok())
-        .flatten();
+            .any(|e| e == "cl_amd_media_ops") => Some("-DATHO -DUSE_AMD -DUNROLL=1"),
+        0x10de => Some("-DATHO -DUSE_NV -DUNROLL=22"),
+        _ => None,
+    };
+    let fast = vendor.and_then(|flags| build(crate::gpu::SHA3_SOURCE, flags).ok());
     let optimized = fast.is_some();
     let program = match fast {
         Some(program) => program,
-        None => build("-DATHO").map_err(|e| anyhow!("{e}"))?,
+        None => build(include_str!("../search.cl"), "-DATHO").map_err(|e| anyhow!("{e}"))?,
     };
     let kernel = Kernel::create(&program, "search")?;
     unsafe {
@@ -287,7 +310,7 @@ pub fn launch(cli: Vec<String>) -> Result<()> {
         let mut hit = Buffer::<u32>::create(&ctx, CL_MEM_READ_WRITE, 1, null_mut())?;
         let digest = Buffer::<u64>::create(&ctx, CL_MEM_READ_WRITE, 6, null_mut())?;
         let mut loaded = None;
-        let scan = |p: &[u64; 31], base: u64, size: usize| -> Result<u32> {
+        let mut launch = |p: &[u64; 31], base: u64, size: usize| -> Result<u32> {
             if loaded.as_ref() != Some(p) {
                 queue.enqueue_write_buffer(&mut params, CL_BLOCKING, 0, p, &[])?;
                 loaded = Some(*p);
@@ -308,10 +331,25 @@ pub fn launch(cli: Vec<String>) -> Result<()> {
             queue.enqueue_read_buffer(&hit, CL_BLOCKING, 0, &mut out, &[])?;
             Ok(out[0])
         };
+        // The upper half of the nonce stays the same within a launch
+        let scan = |p: &[u64; 31], base: u64, size: usize| -> Result<u32> {
+            let left = (1u64 << 32) - (base & 0xffff_ffff);
+            if size as u64 <= left {
+                return launch(p, base, size);
+            }
+            let first = left as usize;
+            match launch(p, base, first)? {
+                u32::MAX => Ok(match launch(p, base.wrapping_add(left), size - first)? {
+                    u32::MAX => u32::MAX,
+                    i => i + first as u32,
+                }),
+                i => Ok(i),
+            }
+        };
         run(
             args,
             panel,
-            if optimized { "AMD media ops" } else { "OpenCL" },
+            if optimized { "OpenCL SHA3" } else { "OpenCL" },
             scan,
         )
     }
@@ -359,6 +397,7 @@ fn run(
         let p = prepare(&h, &[0; 48])?;
         let start = Instant::now();
         let mut hashes = 0u64;
+        let mut batch = Batch::default();
         while start.elapsed().as_secs() < args.benchmark_seconds {
             if let Some(state) = panel.board.pause(args.device) {
                 panel.tick(0, state);
@@ -366,12 +405,14 @@ fn run(
                 continue;
             }
             let tick = Instant::now();
-            scan(&p, hashes, 1 << 24)?;
+            let size = batch.0;
+            scan(&p, hashes, size)?;
             let busy = tick.elapsed();
-            panel.stats.work += 1 << 24;
+            batch.adapt(size, busy);
+            panel.stats.work += size as u64;
             panel.tick(0, "Bench");
             crate::control::throttle(busy);
-            hashes += 1 << 24
+            hashes += size as u64
         }
         println!(
             "Total benchmark {:.3} MH/s",
@@ -458,14 +499,7 @@ fn run(
                 let base =
                     (u32::try_from(job["prefix"].as_u64().ok_or(anyhow!("range"))?)? as u64) << 32;
                 let start = Instant::now();
-                // Keep batches small on low difficulty jobs to avoid discarding extra shares.
-                let size = if target[1] > 0 {
-                    1 << 16
-                } else if target[2] > 0 {
-                    1 << 20
-                } else {
-                    1 << 24
-                };
+                let size = Batch::default().size(&target);
                 for offset in (0..1u64 << 32).step_by(size) {
                     if args.run_seconds != 0 && session.elapsed().as_secs() >= args.run_seconds {
                         let t = session.elapsed().as_secs_f64();
@@ -567,6 +601,25 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn batch_follows_card_and_share_difficulty() {
+        let mut batch = Batch::default();
+        let hard = [0u8; 48];
+        for _ in 0..9 {
+            batch.adapt(batch.0, Duration::from_millis(4));
+        }
+        assert_eq!(batch.size(&hard), 1 << 26);
+        batch.adapt(1 << 16, Duration::ZERO);
+        assert_eq!(batch.0, 1 << 26);
+        // One share in 2^32 nonces, then one in two
+        let mut target = [0u8; 48];
+        target[3] = 1;
+        assert_eq!(batch.size(&target), 1 << 26);
+        assert_eq!(batch.size(&[0x80; 48]), 1 << 16);
+        let mut slow = Batch::default();
+        slow.adapt(1 << 23, Duration::from_millis(30));
+        assert_eq!(slow.size(&hard), 1 << 23);
+    }
     #[test]
     fn atho_tail_matches_sha3() {
         let h: Vec<_> = (0..323).map(|i| i as u8).collect();

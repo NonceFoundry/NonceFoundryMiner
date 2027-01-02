@@ -103,6 +103,9 @@ pub(super) fn count_for(args:&[String])->Result<usize>{
     Ok(crate::gpu::devices()?.len())
 }
 fn split(args: Vec<String>, count: usize) -> Result<Vec<Vec<String>>> {
+    split_named(args, count, crate::multi::one_worker())
+}
+fn split_named(args: Vec<String>, count: usize, one: bool) -> Result<Vec<Vec<String>>> {
     if imn_multi(&args) {
         ensure!(!args.iter().any(|a| a=="--device"),"Specify GPU selection only once");
     }
@@ -155,11 +158,11 @@ fn split(args: Vec<String>, count: usize) -> Result<Vec<Vec<String>>> {
             "--device".into(),
             id.to_string(),
             "--worker".into(),
-            if n==1 {worker.to_owned()} else if atho(&args) {
+            if n==1 || one {worker.to_owned()} else if atho(&args) {
                 ensure!(worker.is_ascii() && !worker.is_empty() && worker.len()<=24,"Invalid ATHO worker");
                 let suffix=format!("_{id}");
                 format!("{}{}", &worker[..worker.len().min(24-suffix.len())],suffix)
-            } else {crate::multi::worker(worker, id)?},
+            } else {crate::multi::named(worker, id)?},
         ]);
         jobs.push(a);
     }
@@ -189,7 +192,7 @@ mod tests {
     use super::*;
     #[test]
     fn split_preserves_order() {
-        let v=split("--devices 3,1 --temp-stop 83,81 --temp-resume 71 --intensity 95,77 --worker rig --coin qtmc".split_whitespace().map(str::to_string).collect(),4).unwrap();
+        let v=split_named("--devices 3,1 --temp-stop 83,81 --temp-resume 71 --intensity 95,77 --worker rig --coin qtmc".split_whitespace().map(str::to_string).collect(),4,false).unwrap();
         assert_eq!(v.len(), 2);
         assert_eq!(value(&v[1], &["--worker"]), Some("rig_1"));
         assert_eq!(value(&v[0], &["--intensity"]), Some("95"));
@@ -210,7 +213,7 @@ mod tests {
     #[test]
     fn imn_devices() {
         let args="--coin imn --devices 2,0 --worker rig --pool noncefoundry.online:19462 --power 92".split_whitespace().map(String::from).collect();
-        let jobs=split(args,3).unwrap();
+        let jobs=split_named(args,3,false).unwrap();
         assert_eq!(jobs.len(),2);
         for (row,id) in jobs.iter().zip(["2","0"]) {
             assert_eq!(value(row,&["--device"]),Some(id));
@@ -219,9 +222,18 @@ mod tests {
         }
     }
     #[test]
+    fn one_worker_for_all_cards() {
+        for coin in ["imn","qtmc","vnm","atho"] {
+            let args=format!("--coin {coin} --devices 0,2 --worker rig").split_whitespace().map(String::from).collect();
+            let jobs=split_named(args,3,true).unwrap();
+            assert_eq!(jobs.len(),2);
+            assert!(jobs.iter().all(|row|value(row,&["--worker"])==Some("rig")));
+        }
+    }
+    #[test]
     fn atho_devices(){
         let args="--coin atho --devices 2,0 --mode SOLO --worker abcdefghijklmnopqrstuvwx --intensity 95,85 --until-block".split_whitespace().map(String::from).collect();
-        let jobs=split(args,3).unwrap();
+        let jobs=split_named(args,3,false).unwrap();
         assert_eq!(jobs.len(),2);
         for (i,row) in jobs.iter().enumerate(){
             assert_eq!(value(row,&["--worker"]).unwrap(),format!("abcdefghijklmnopqrstuv_{}",[2,0][i]));
@@ -231,7 +243,7 @@ mod tests {
     }
     #[test]
     fn vnm_devices(){
-        let jobs=|spec:&str,n|split(vec!["--coin".into(),"vnm".into(),"--devices".into(),spec.into(),"--backend".into(),"cuda".into()],n);
+        let jobs=|spec:&str,n|split_named(vec!["--coin".into(),"vnm".into(),"--devices".into(),spec.into(),"--backend".into(),"cuda".into()],n,false);
         for n in [1,2,4,8]{
             let rows=jobs("all",n).unwrap();
             assert_eq!(rows.len(),n);

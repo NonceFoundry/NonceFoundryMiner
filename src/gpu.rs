@@ -148,7 +148,13 @@ fn fastest(n: usize, mut sample: impl FnMut(usize) -> Result<f64>) -> Result<(us
     Ok((winner.context("All QTMC GPU backends failed")?, medians))
 }
 
+/// One kernel for QTMC, ATHO and EPROOF.
+pub const SHA3_SOURCE: &str = include_str!("sha3.cl");
+
 impl Gpu {
+    /// Selects the shared SHA-3 kernel, which AMD cards always use.
+    const SHA3: &'static str = "sha3";
+
     const FUSED_FLAGS: &'static str = "-DNV_SHF -DNV_XOR -DFUSE_THETA";
 
     const FUSED_LAST: &'static str = "-DNV_SHF -DNV_XOR -DFUSE_THETA -DSPLIT_LAST";
@@ -164,6 +170,8 @@ impl Gpu {
             (false, 12, "", "LOP3 / 12"),
             (false, 6, "", "LOP3 / 6"),
             (true, 24, "", "OpenCL / 24"),
+            (false, 1, Self::SHA3, "SHA3 / 1"),
+            (false, 22, Self::SHA3, "SHA3 / 22"),
         ]
         .into_iter()
         .chain((!eproof).then_some((
@@ -390,22 +398,28 @@ impl Gpu {
         let nv = d.vendor_id()? == 0x10de && !portable;
         let opts = if nv {
             "-DALL_HITS -DNV_LOP"
-        } else if amd {
-            "-DALL_HITS -DUSE_AMD"
         } else {
             "-DALL_HITS"
         };
-        let source = include_str!("../search.cl")
-            .replace("#pragma unroll 24", &format!("#pragma unroll {unroll}"));
-        let coin = if eproof { "-DEPROOF " } else { "" };
-        let opts = format!("{coin}{opts} {flags}");
+        let (source, opts) = if amd || flags == Self::SHA3 {
+            let coin = if eproof { "EPROOF" } else { "QTMC" };
+            let vendor = if nv { "-DUSE_NV" } else { "-DUSE_AMD" };
+            // A plain loop is as fast on AMD and builds in half a second
+            let unroll = if amd { 1 } else { unroll };
+            (SHA3_SOURCE.to_owned(), format!("-D{coin} {vendor} -DUNROLL={unroll}"))
+        } else {
+            let source = include_str!("../search.cl")
+                .replace("#pragma unroll 24", &format!("#pragma unroll {unroll}"));
+            let coin = if eproof { "-DEPROOF " } else { "" };
+            (source, format!("{coin}{opts} {flags}"))
+        };
         let prog = Program::create_and_build_from_source(&ctx, &source, opts.trim())
             .map_err(|e| anyhow!("{e}"))?;
         let kernel = Kernel::create(&prog, "search")?;
         let limit = kernel.get_work_group_size(d.id())?;
         let group = [256, 128, 64, 32, 16, 8, 4, 2, 1]
             .into_iter()
-            .find(|&n| n <= limit && (nv || n <= 128))
+            .find(|&n| n <= limit && (nv || amd || n <= 128))
             .context("Invalid group limit")?;
         let name = label(d)?;
         println!(
@@ -541,10 +555,11 @@ impl Gpu {
             "PASS  Known block  |  {} matching shares  |  65,536 CPU checks",
             expected.len()
         );
+        // Long enough that a busy CPU, slow to start the next batch, costs little
         loop {
             let start = std::time::Instant::now();
             self.scan(0, self.batch, false)?;
-            if start.elapsed().as_millis() >= 10 || self.batch >= 1 << 25 {
+            if start.elapsed().as_millis() >= 20 || self.batch >= 1 << 26 {
                 break;
             }
             self.batch *= 2;

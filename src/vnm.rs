@@ -89,8 +89,25 @@ pub fn cuda_count() -> Result<usize> {
     ensure!(n > 0, "No CUDA devices");
     Ok(n as usize)
 }
+/// The OpenCL kernel is many times faster than the CUDA library, so a card asked for by its
+/// CUDA number is looked up by PCI bus. None keeps CUDA.
+fn same_card(cuda: usize) -> Option<usize> {
+    let name = if cfg!(windows) { "vnmcu.dll" } else { "libvnmcu.so" };
+    let lib = dlopen2::raw::Library::open(std::env::current_exe().ok()?.with_file_name(name)).ok()?;
+    let get_bus: unsafe extern "C" fn(i32) -> i32 = unsafe { lib.symbol("vnm_bus") }.ok()?;
+    let bus = u32::try_from(unsafe { get_bus(cuda.try_into().ok()?) }).ok()?;
+    crate::gpu::devices().ok()?.iter().position(|d| {
+        d.vendor_id().ok() == Some(0x10de) && crate::gpu::bus(d) == Some(bus)
+    })
+}
 pub fn endpoint(value: &str) -> Result<Pool> {
     Pool::parse_with(value, false)
+}
+/// Doubles a batch that takes under 12 ms. `next` is the nonce that follows; it has to be a
+/// multiple of the new size for the batches to end with the nonce range.
+fn larger(batch: usize, cost: Duration, next: u64, limit: usize) -> usize {
+    let double = batch * 2;
+    if cost < Duration::from_millis(12) && double <= limit && next % double as u64 == 0 { double } else { batch }
 }
 trait Wire: Read + Write + Send {}
 impl<T: Read + Write + Send> Wire for T {}
@@ -190,10 +207,12 @@ pub fn run(args: &[String]) -> Result<()> {
         .unwrap_or("10")
         .parse::<u64>()?
         .clamp(1, 3600);
-    let batch = get("--batch").unwrap_or("65536").parse::<usize>()?;
+    // Without --batch it grows until a call takes long enough to keep the card busy
+    let fixed = get("--batch").map(str::parse::<usize>).transpose()?;
+    let mut batch = fixed.unwrap_or(gpu::N);
     ensure!(
-        matches!(batch, 65536 | 131072 | 262144),
-        "batch must be 65536, 131072 or 262144"
+        batch.is_power_of_two() && (gpu::N..=gpu::LARGEST).contains(&batch),
+        "batch must be a power of two from 65536 to 4194304"
     );
     let intensity = get("--intensity").unwrap_or("100");
     if intensity == "auto" {
@@ -209,7 +228,12 @@ pub fn run(args: &[String]) -> Result<()> {
         .or_else(|| get("--devices"))
         .unwrap_or("0")
         .parse::<usize>()?;
-    let mut device = gpu::Device::new(kind, id)?;
+    let (kind, card) = match (kind == "cuda").then(|| same_card(id)).flatten() {
+        Some(card) => ("opencl", card),
+        None => (kind, id),
+    };
+    let mut device = gpu::Device::new(kind, card)?;
+    batch = batch.min(device.largest());
     let (name, bus, nv) = if let gpu::Device::Cu(lib, _, index) = &device {
         let get_bus: unsafe extern "C" fn(i32) -> i32 = unsafe { lib.symbol("vnm_bus")? };
         (
@@ -219,7 +243,7 @@ pub fn run(args: &[String]) -> Result<()> {
         )
     } else {
         let devices = crate::gpu::devices()?;
-        let d = devices.get(id).context("GPU disconnected")?;
+        let d = devices.get(card).context("GPU disconnected")?;
         (crate::gpu::label(d)?, crate::gpu::bus(d), d.vendor_id()? == 0x10de)
     };
     let board = crate::rig::Board::new(
@@ -236,8 +260,16 @@ pub fn run(args: &[String]) -> Result<()> {
     board.thresholds(&[(id, limits[0])].into_iter().collect());
     board.monitor();
     device.verify()?;
+    println!("PASS VNM double Groestl-512 | 1036 CPU comparisons");
 
     if bench {
+        if fixed.is_none() {
+            for _ in 0..40 {
+                let b = std::time::Instant::now();
+                device.find(&[0; 80], 0, &[0; 32], batch)?;
+                batch = larger(batch, b.elapsed(), 0, device.largest());
+            }
+        }
         let start = std::time::Instant::now();
         let mut n = 0u64;
         let mut last = start;
@@ -305,11 +337,31 @@ pub fn run(args: &[String]) -> Result<()> {
     let expired = |start: std::time::Instant| seconds > 0 && start.elapsed().as_secs() >= seconds;
     let reconnect = || crate::monitor::RECONNECT.load(std::sync::atomic::Ordering::Relaxed);
     let mut requested = reconnect();
+    let fee_pool = endpoint(crate::pool::VNM.default_pool)?;
+    let mut clock = crate::pool::FeeClock::default();
     while !expired(stats.start) && accepted < count {
         let current = &pools[index];
         stats.endpoint = current.label();
         select_account(&mut stats, current);
-        println!("VNM | {worker} | {kind} | {} | fee 0%", stats.endpoint);
+        let recipient = current.fee_recipient(&crate::pool::VNM, user);
+        let turn = recipient.is_some() && clock.due();
+        stats.audit.add(stats.work);
+        stats.donation = turn;
+        stats.fee_recipient = recipient;
+        stats.audit.paying = recipient.is_some();
+        stats.audit.current_fee = turn;
+        let (current, user, worker) = match recipient {
+            Some(developer) if turn => (&fee_pool, developer, "dev"),
+            _ => (current, user, worker),
+        };
+        if turn {
+            stats.endpoint = current.label();
+            stats.event("Dev fee 1% / NonceFoundry PPLNS");
+        } else {
+            println!("VNM | {worker} | {kind} | {} | Dev fee {}", stats.endpoint, stats.fee_label());
+        }
+        let mut developed = Duration::ZERO;
+        let turn_start = std::time::Instant::now();
         let mut gpu_failure = false;
         let result = (|| -> Result<()> {
             let (mut input, mut extra, mut many) = connect(current, user, worker)?;
@@ -321,7 +373,12 @@ pub fn run(args: &[String]) -> Result<()> {
                     requested = reconnect();
                     return Ok(());
                 }
-                if index > 0 && failback > 0 {
+                if turn && (developed >= crate::pool::FeeClock::SLOT || turn_start.elapsed().as_secs() >= 180)
+                    || !turn && clock.due()
+                {
+                    return Ok(());
+                }
+                if !turn && index > 0 && failback > 0 {
                     if probe.as_ref().is_some_and(|p| p.is_finished()) {
                         let result = probe.take().unwrap().join();
                         last_probe = std::time::Instant::now();
@@ -334,6 +391,9 @@ pub fn run(args: &[String]) -> Result<()> {
                             failures = 0;
                             stats.endpoint = pools[0].label();
                             select_account(&mut stats, &pools[0]);
+                            stats.audit.add(stats.work);
+                            stats.fee_recipient = pools[0].fee_recipient(&crate::pool::VNM, user);
+                            stats.audit.paying = stats.fee_recipient.is_some();
                             println!("VNM primary restored | {}", stats.endpoint);
                         }
                     }
@@ -356,11 +416,19 @@ pub fn run(args: &[String]) -> Result<()> {
                 wait += job_wait.elapsed();
                 let j = &msg["params"];
                 round = round.checked_add(1).context("extranonce exhausted")?;
-                let extra2 = format!("{round:08x}");
+                let mut extra2 = format!("{round:08x}");
                 let mut h = header(j, &extra, &extra2)?;
                 let start = std::time::Instant::now();
-                let mut found = false;
-                for base in (0..=u32::MAX).step_by(batch) {
+                let mut next = 0u64;
+                loop {
+                    if next > u32::MAX as u64 {
+                        // All nonces tried: the same job goes on with another extranonce
+                        round = round.checked_add(1).context("extranonce exhausted")?;
+                        extra2 = format!("{round:08x}");
+                        h = header(j, &extra, &extra2)?;
+                        next = 0;
+                    }
+                    let base = next as u32;
                     if requested != reconnect() {
                         requested = reconnect();
                         return Ok(());
@@ -382,7 +450,16 @@ pub fn run(args: &[String]) -> Result<()> {
                     gpu_failure = false;
                     let cost = scan_start.elapsed();
                     busy += cost;
+                    if turn {
+                        developed += cost;
+                    } else if stats.fee_recipient.is_some() {
+                        clock.add(cost);
+                    }
                     stats.work += batch as u64;
+                    next += batch as u64;
+                    if fixed.is_none() {
+                        batch = larger(batch, cost, next, device.largest());
+                    }
                     if last_report.elapsed() >= Duration::from_secs(1) {
                         stats.show(&name, 0, "Mining");
                         board.tick(false);
@@ -397,8 +474,10 @@ pub fn run(args: &[String]) -> Result<()> {
                                 Groestl512::digest(Groestl512::digest(&h))[..32].to_vec();
                             digest.reverse();
                             ensure!(digest <= target, "GPU mismatch");
-                            stats.audit.best =
-                                stats.audit.best.max(crate::monitor::difficulty(&digest));
+                            if !turn {
+                                stats.audit.best =
+                                    stats.audit.best.max(crate::monitor::difficulty(&digest));
+                            }
                             candidates.push((digest, nonce));
                         }
                         // A block candidate must precede any lower difficulty shares.
@@ -441,7 +520,7 @@ pub fn run(args: &[String]) -> Result<()> {
                             std::slice::from_ref(&r)
                         };
                         ensure!(results.len() == take, "wrong result count");
-                        for result in results {
+                        for result in results.iter().filter(|_| !turn) {
                             stats.latency(sent);
                             if result["result"] == true && result["error"].is_null() {
                                 stats.good += 1;
@@ -456,22 +535,31 @@ pub fn run(args: &[String]) -> Result<()> {
                         }
                         failures = 0;
                         crate::control::throttle(cost);
-                        found = true;
                         break;
                     }
                     crate::control::throttle(cost);
+                    if if turn { developed >= crate::pool::FeeClock::SLOT } else { clock.due() } {
+                        return Ok(());
+                    }
                     ensure!(start.elapsed().as_secs() < 150, "job timeout");
                 }
-                ensure!(found, "nonce range exhausted");
             }
             Ok(())
         })();
+        let failure = result.as_ref().err().map(|e| e.to_string());
+        if turn {
+            clock.reset();
+        }
         if let Err(e) = result {
             if gpu_failure
                 || e.to_string() == "GPU mismatch"
                 || e.to_string().starts_with("CUDA error")
             {
                 return Err(e);
+            }
+            if turn {
+                stats.event(&format!("Fee unavailable ({}) / returning to user", failure.unwrap_or_default()));
+                continue;
             }
             failures += 1;
             eprintln!("VNM {}: {e}", stats.endpoint);
@@ -485,10 +573,11 @@ pub fn run(args: &[String]) -> Result<()> {
                 board.tick(false);
                 std::thread::sleep(Duration::from_millis(250));
             }
-        } else {
+        } else if !turn && !clock.due() {
             index = 0;
         }
     }
+    stats.donation = false;
     ensure!(stats.work > 0, "No VNM work received");
     let elapsed = stats.start.elapsed().as_secs_f64();
     stats.last = std::time::Instant::now() - Duration::from_secs(2);
@@ -504,6 +593,17 @@ pub fn run(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn batches_end_with_the_nonces() {
+        let (mut batch, mut next) = (gpu::N, 0u64);
+        while next <= u32::MAX as u64 {
+            next += batch as u64;
+            batch = larger(batch, Duration::from_millis(1), next, gpu::LARGEST);
+        }
+        assert_eq!((next, batch), (1 << 32, gpu::LARGEST));
+        assert_eq!(larger(65536, Duration::from_millis(20), 0, gpu::LARGEST), 65536);
+        assert_eq!(larger(262144, Duration::ZERO, 0, 262144), 262144);
+    }
     #[test]
     fn primary_job_probe() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -543,13 +643,10 @@ mod tests {
         ] {
             let pool = endpoint(url).unwrap();
             assert_eq!(pool.tls, url.starts_with("stratum+ssl"));
-            for coin in [crate::pool::VNM, crate::pool::EPROOF] {
-                assert!(pool.fee_recipient(&coin, "user").is_none());
-            }
-            for coin in [crate::pool::QTMC, crate::pool::VARV, crate::pool::BI3] {
+            for coin in crate::pool::COINS {
                 assert_eq!(
-                    pool.fee_recipient(&coin, "user").is_some(),
-                    crate::pool::ENABLED && !pool.own()
+                    pool.fee_recipient(coin, "user").is_some(),
+                    crate::pool::ENABLED && !pool.own() && coin.developer_address.is_some()
                 );
             }
         }

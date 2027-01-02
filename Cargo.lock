@@ -816,7 +816,7 @@ dependencies = [
 
 [[package]]
 name = "noncefoundryminer"
-version = "2.3.2"
+version = "2.4.0"
 dependencies = [
  "anyhow",
  "cc",
@@ -829,6 +829,7 @@ dependencies = [
  "imoney-core",
  "imoney-pow",
  "keccak",
+ "libc",
  "native-tls",
  "opencl3",
  "rand",

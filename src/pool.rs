@@ -60,22 +60,22 @@ pub const BI3: Coin = Coin {
     hrp: Some("bi3"),
     unit: CPU_UNIT,
 };
-/// No developer fee until the coin has a developer address.
 pub const EPROOF: Coin = Coin {
     symbol: "eproof",
     name: "EPROOF",
     algo: Algo::Eproof,
     default_pool: "stratum+tcp://noncefoundry.online:19441",
-    developer_address: None,
+    developer_address: Some("ep59da427139d775469d09ea6b4cb25b7d6a7b66faa8f05bdc5008e1403cc9122d7352ceac"),
     hrp: None,
     unit: UNIT,
 };
 pub const IMN: Coin = Coin {
     symbol: "imn", name: "IMN", algo: Algo::Hallmark,
-    default_pool: crate::options::IMN, developer_address: None, hrp: None, unit: UNIT,
+    default_pool: crate::options::IMN,
+    developer_address: Some("imn:qzu70sqlfqp8kk4x2txkzuwc6uackhywarp7l68xjjz7ze4fdxrjvswkcjy"), hrp: None, unit: UNIT,
 };
-pub const ATHO: Coin=Coin{symbol:"atho",name:"ATHO",algo:Algo::Atho,default_pool:"tls://noncefoundry.online:19511",developer_address:None,hrp:None,unit:UNIT};
-pub const VNM: Coin=Coin{symbol:"vnm",name:"VNM",algo:Algo::Groestl,default_pool:"stratum+tcp://noncefoundry.online:19501",developer_address:None,hrp:None,unit:UNIT};
+pub const ATHO: Coin=Coin{symbol:"atho",name:"ATHO",algo:Algo::Atho,default_pool:"tls://noncefoundry.online:19511",developer_address:Some("A2DPZYZb44vAmh75fwrgErUbSzFR6eTzgGcV4QjKTXsvfep7v6m3H"),hrp:None,unit:UNIT};
+pub const VNM: Coin=Coin{symbol:"vnm",name:"VNM",algo:Algo::Groestl,default_pool:"stratum+tcp://noncefoundry.online:19501",developer_address:Some("VVRAYxxE37VcvtWUvpdW4e2JkUajLarTti"),hrp:None,unit:UNIT};
 pub const COINS: [&Coin; 6] = [&QTMC, &EPROOF, &VARV, &BI3, &VNM, &ATHO];
 /// Prefer an exact match, then a known profile with the same memory and work factors.
 pub fn fee_coin(coin: &Coin) -> &Coin {
@@ -169,7 +169,7 @@ pub const UNIT: u64 = 1 << 33;
 pub const USER: u64 = 99 * UNIT;
 pub const ENABLED: bool = cfg!(feature = "dev-fee");
 pub const FEE_POLICY: &str = if ENABLED {
-    "0% on NonceFoundry, ATHO, EPROOF, VNM and unmatched Yespower, otherwise 1%"
+    "0% on NonceFoundry and unmatched Yespower, 1% on other pools"
 } else {
     "0% on all pools"
 };
@@ -254,6 +254,26 @@ impl Pool {
         } else {
             Ok(Box::new(sock))
         }
+    }
+}
+
+/// Developer share for the coins that keep their own connection loop (IMN, VNM, ATHO): half a
+/// minute of mining after every 49.5 minutes, on pools other than NonceFoundry.
+#[derive(Default)]
+pub struct FeeClock {
+    user: std::time::Duration,
+}
+impl FeeClock {
+    pub const SLOT: std::time::Duration = std::time::Duration::from_secs(30);
+    pub fn add(&mut self, busy: std::time::Duration) {
+        self.user += busy;
+    }
+    pub fn due(&self) -> bool {
+        self.user >= Self::SLOT * 99
+    }
+    /// Starts over after the developer's turn, also when it could not be taken.
+    pub fn reset(&mut self) {
+        self.user = Default::default();
     }
 }
 
@@ -463,6 +483,22 @@ mod tests {
         let mut c = Cycle::new(CPU_UNIT);
         c.advance(99 * CPU_UNIT, false);
         assert!(c.donation && c.limit() == CPU_UNIT);
+    }
+    #[test]
+    fn fee_clock_gives_one_percent() {
+        let mut c = FeeClock::default();
+        c.add(FeeClock::SLOT * 99 - std::time::Duration::from_millis(1));
+        assert!(!c.due());
+        c.add(std::time::Duration::from_millis(1));
+        assert!(c.due());
+        c.reset();
+        assert!(!c.due());
+        for coin in COINS.into_iter().chain([&IMN]) {
+            let dev = coin.developer_address.unwrap();
+            let other = Pool::parse("pool.example:3443").unwrap();
+            assert_eq!(other.fee_recipient(coin, "user"), ENABLED.then_some(dev), "{}", coin.symbol);
+            assert_eq!(other.fee_recipient(coin, dev), None);
+        }
     }
     #[test]
     fn fee_budget() {

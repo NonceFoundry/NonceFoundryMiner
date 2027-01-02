@@ -1,6 +1,6 @@
 [package]
 name = "noncefoundryminer"
-version = "2.3.2"
+version = "2.4.0"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -32,6 +32,9 @@ tokio = { version = "1", features = ["rt-multi-thread","macros","net","io-util",
 tokio-native-tls = "0.3"
 tokio-util = {version="0.7", features=["codec"]}
 futures-util = "0.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Threading"] }

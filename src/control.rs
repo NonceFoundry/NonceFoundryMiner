@@ -246,6 +246,14 @@ struct Plan {
 fn number(v: &Value) -> Result<u64> {
     v.as_u64().context("Expected positive integer")
 }
+/// 1750, "1750,*,1650" or [1750, "*", 1650]
+fn clock_list(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(all) => all.iter().map(clock_list).collect::<Vec<_>>().join(","),
+        other => other.to_string(),
+    }
+}
 fn config(v: Value) -> Result<Plan> {
     let mut p = Plan::default();
     let mut bench = None;
@@ -254,6 +262,11 @@ fn config(v: Value) -> Result<Plan> {
             "interactive" => {
                 p.interactive = val.as_bool().context("Expected interactive boolean")?
             }
+            "nvidia" | "amd" => for (name, x) in val.as_object().with_context(|| format!("Expected {key} object"))? {
+                crate::clocks::set(&format!("{key}-{}", name.replace('_', "-")), &clock_list(x))?;
+            },
+            _ if crate::clocks::option(key) => crate::clocks::set(key, &clock_list(val))?,
+            "worker_per_gpu" => crate::multi::WORKER_PER_GPU.store(val.as_bool().context("Expected worker_per_gpu boolean")?, Ordering::Relaxed),
             "pool_stats" => p.pool_stats = val.as_bool().context("Expected pool_stats boolean")?,
             "log_file" => p.log = Some(val.as_str().context("Log path")?.into()),
             "log_mb" => p.log_mb = Some(number(val)?),
@@ -309,7 +322,7 @@ fn config(v: Value) -> Result<Plan> {
                 "backend" if coin.symbol=="atho"=>ensure!(matches!(x.as_str(),Some("opencl"|"cuda"|"auto")),"Invalid backend"),
                 "pool" | "backup_pool" if coin.symbol=="atho"=>{crate::atho::endpoint(x.as_str().context("Expected TLS URL")?)?;},
                 "refresh_ms" if coin.symbol=="atho"=>ensure!((250..=5000).contains(&number(x)?),"Invalid refresh interval"),
-                "batch" if coin.symbol=="vnm" => ensure!(matches!(number(x)?,65536|131072|262144),"Invalid batch"),
+                "batch" if coin.symbol=="vnm" => ensure!(number(x)?.is_power_of_two() && (65536..=4194304).contains(&number(x)?),"Invalid batch"),
                 "backend" if coin.symbol=="vnm" => ensure!(matches!(x.as_str(),Some("opencl"|"cuda")),"Expected opencl or cuda"),
                 "pool" | "backup_pool" => {
                     crate::pool::Pool::parse_with(
@@ -375,14 +388,75 @@ struct Running {
     child: Child,
     alive: Arc<Mutex<Instant>>,
     reader: Option<thread::JoinHandle<()>>,
+    stuck: bool,
+    unkillable: bool,
+}
+/// How long a killed worker may take to exit. One stuck in a GPU driver ignores the kill.
+const KILL_GRACE: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 10_000 });
+/// A worker that ran this long gets its full number of restarts back.
+const STABLE: Duration = Duration::from_secs(30 * 60);
+impl Running {
+    /// Ends the worker. Returns false if it is still there when the grace period is over.
+    fn end(&mut self) -> bool {
+        // Once it is known to be stuck there is no point in waiting again
+        let grace = if self.stuck { Duration::ZERO } else { KILL_GRACE };
+        if !(cfg!(test) && self.unkillable) {
+            let _ = self.child.kill();
+        }
+        self.stuck = !exits_within(&mut self.child, grace);
+        !self.stuck
+    }
+}
+fn exits_within(child: &mut Child, grace: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return true;
+        }
+        if start.elapsed() >= grace {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(h) = self.reader.take() {
-            let _ = h.join();
+        // The reader ends with the worker, so it cannot be joined while the worker is stuck
+        if self.end() {
+            if let Some(h) = self.reader.take() {
+                let _ = h.join();
+            }
         }
+    }
+}
+/// Keeps the cards of a stuck worker visible, at zero speed.
+fn report_stuck(rows: &Rows, id: usize) {
+    let prefix = format!("{id}/");
+    for (_, (at, v)) in rows.lock().unwrap().iter_mut().filter(|(k, _)| k.starts_with(&prefix)) {
+        *at = Instant::now();
+        v["state"] = json!("Failed");
+        v["hps"] = json!(0);
+        v["instant_hps"] = json!(0);
+        #[cfg(target_os = "linux")]
+        if let (Some(dir), Some(idx)) = (std::env::var_os("QTMC_STATS_DIR"), v["idx"].as_u64()) {
+            let path = std::path::Path::new(&dir).join(format!("gpu-{idx}.json"));
+            let old = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+            if let Some(mut data) = old.filter(Value::is_object) {
+                data["mhs"] = json!(0);
+                data["hps"] = json!(0);
+                let tmp = path.with_extension("tmp");
+                let _ = std::fs::write(&tmp, data.to_string()).and_then(|_| std::fs::rename(&tmp, &path));
+            }
+        }
+    }
+}
+/// Workers must not inherit the HiveOS lock: one stuck in a driver would hold it after the
+/// miner is gone and no new miner could start.
+#[cfg(target_os = "linux")]
+fn keep_lock_private() {
+    if let Some(fd) = std::env::var("NFM_LOCK_FD").ok().and_then(|v| v.parse::<i32>().ok()).filter(|n| *n > 2) {
+        // SAFETY: only sets a flag on a descriptor; an invalid one is refused
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC); }
     }
 }
 #[derive(Clone, Default)]
@@ -413,6 +487,7 @@ fn launch(
         .env("NFM_ADJUST", state.adjust.to_string())
         .env("NFM_POOL_STATS", if channels.stats { "1" } else { "0" })
         .env("NO_COLOR", "1")
+        .envs(crate::clocks::export())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
@@ -479,6 +554,8 @@ fn launch(
         child,
         alive,
         reader: Some(reader),
+        stuck: false,
+        unkillable: cfg!(test) && args.iter().any(|a| a.ends_with("simulated_stuck")),
     })
 }
 fn expired(rows: &Rows, id: usize, start: Instant, limit: u64) -> bool {
@@ -539,6 +616,8 @@ fn run(mut p: Plan) -> Result<()> {
     supervise(p,isolated,crate::stop_signal()?)
 }
 fn supervise(p: Plan, isolated: bool, stop: Arc<std::sync::atomic::AtomicBool>) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    keep_lock_private();
     let rows = Rows::default();
     if p.api != 0 {
         api(p.api, rows.clone())?;
@@ -572,8 +651,9 @@ fn supervise(p: Plan, isolated: bool, stop: Arc<std::sync::atomic::AtomicBool>) 
                 .and_then(|p| p[1].parse::<u64>().ok())
                 .filter(|n| *n > 0);
             let epoch = Instant::now();
-            for attempt in 0..=3 {
-                if attempt > 0 && limit.is_some_and(|n| epoch.elapsed().as_secs() >= n) {
+            let mut attempt = 0;
+            for restarts in 0u32.. {
+                if restarts > 0 && limit.is_some_and(|n| epoch.elapsed().as_secs() >= n) {
                     return Ok(());
                 }
                 if stop.load(Ordering::Relaxed) {
@@ -584,7 +664,7 @@ fn supervise(p: Plan, isolated: bool, stop: Arc<std::sync::atomic::AtomicBool>) 
                     .retain(|k, _| !k.starts_with(&format!("{id}/")));
                 let _cleanup = Finished(rows.clone(), id);
                 let mut current = args.clone();
-                if attempt > 0 {
+                if restarts > 0 {
                     if let Some(n) = limit {
                         if let Some(pos) = current
                             .iter()
@@ -597,7 +677,8 @@ fn supervise(p: Plan, isolated: bool, stop: Arc<std::sync::atomic::AtomicBool>) 
                         }
                     }
                 }
-                let mut proc = launch(&current, id, rows.clone(), attempt, channels.clone())?;
+                let mut proc = launch(&current, id, rows.clone(), restarts, channels.clone())?;
+                let launched = Instant::now();
                 loop {
                     if stop.load(Ordering::Relaxed) {
                         return Ok(());
@@ -617,10 +698,28 @@ fn supervise(p: Plan, isolated: bool, stop: Arc<std::sync::atomic::AtomicBool>) 
                     }
                     thread::sleep(Duration::from_millis(200));
                 }
+                if !proc.end() {
+                    eprintln!("Worker {} is stuck in the GPU driver and cannot be stopped. Other workers keep mining. Reboot to recover this GPU.", id + 1);
+                    let mut shown: Option<Instant> = None;
+                    while !exits_within(&mut proc.child, Duration::from_millis(200)) {
+                        if stop.load(Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                        if shown.is_none_or(|at| at.elapsed() >= Duration::from_secs(5)) {
+                            shown = Some(Instant::now());
+                            report_stuck(&rows, id);
+                        }
+                    }
+                    eprintln!("Worker {} was released by the GPU driver", id + 1);
+                }
                 drop(proc);
+                if launched.elapsed() >= STABLE {
+                    attempt = 0;
+                }
                 ensure!(watch > 0 && attempt < 3, "Worker {} stopped", id + 1);
                 drop(_cleanup);
                 eprintln!("Watchdog restarting worker {} ({}/3)", id + 1, attempt + 1);
+                attempt += 1;
                 thread::sleep(Duration::from_secs(2));
             }
             Ok(())
@@ -721,6 +820,9 @@ pub fn prepare() -> Result<Option<Vec<String>>> {
         match a.as_str() {
             "--interactive" => p.interactive = true,
             "--pool-stats" => p.pool_stats = true,
+            _ if a.strip_prefix("--").is_some_and(crate::clocks::option) =>
+                crate::clocks::set(&a[2..], &it.next().with_context(|| format!("{a} needs a value"))?)?,
+            "--worker-per-gpu" => crate::multi::WORKER_PER_GPU.store(true, Ordering::Relaxed),
             "--log-file" => p.log = Some(it.next().context("Log path")?.into()),
             "--log-mb" => p.log_mb = Some(it.next().context("Log size")?.parse()?),
             "--api-port" => p.api = it.next().context("API port")?.parse()?,
@@ -897,6 +999,34 @@ mod tests {
         assert!(lines.any(|s|s.contains("BI3")));
         assert!(lines.any(|s|s.contains("ATHO")));
         assert!(lines.any(|s|s.contains("BI3")));
+    }
+    #[test]
+    fn simulated_stuck(){
+        if std::env::var_os("TEST_ATTEMPT").is_none(){return}
+        report(json!({"idx":1,"kind":"GPU","coin":"IMN","state":"Mining","hps":789}));
+        if std::env::var("TEST_ATTEMPT").unwrap()=="0"{
+            thread::sleep(Duration::from_secs(6));
+        }
+    }
+    #[test]
+    fn stuck_worker_does_not_block_the_others(){
+        let path=std::env::temp_dir().join(format!("stuck-{}.log",std::process::id()));
+        let _=std::fs::remove_file(&path);
+        let jobs=|names:&[&str]|names.iter().map(|n|vec!["--exact".into(),format!("control::tests::simulated_{n}"),"--nocapture".into()]).collect();
+        let p=Plan{jobs:jobs(&["stuck","cpu"]),watch:1,log:Some(path.clone()),..Default::default()};
+        supervise(p,true,Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
+        let log=std::fs::read_to_string(&path).unwrap();
+        let _=std::fs::remove_file(path);
+        // Started again only after the driver let go of it
+        assert_eq!(log.matches("\"coin\":\"IMN\"").count(),2,"{log}");
+        assert_eq!(log.matches("\"coin\":\"BI3\"").count(),22,"{log}");
+        // Stopping the miner does not wait for it
+        let stop=Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let later=stop.clone();
+        thread::spawn(move||{thread::sleep(Duration::from_secs(3));later.store(true,Ordering::Relaxed)});
+        let start=Instant::now();
+        supervise(Plan{jobs:jobs(&["stuck"]),watch:1,..Default::default()},true,stop).unwrap();
+        assert!(start.elapsed()<Duration::from_secs(5));
     }
     #[test]
     fn zero_speed_restarts_only_active_workers() {

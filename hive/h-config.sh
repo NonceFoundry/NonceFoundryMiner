@@ -3,7 +3,7 @@ nfm_config() {
     local port="" explicit_mode="" atho_mode=PPLNS backup="" cpu_backup="" retries="" pause="" failback="" watchdog="" high="" low=""
     local login="$CUSTOM_TEMPLATE" pool="${CUSTOM_URL:-}" algo="" threads="" selected
     local wallet="${login%%.*}" rig="${WORKER_NAME:-rig}" list=all opt tmp pattern value
-    local batch="" backend="" gpu_explicit="" dual="" second="" secondary="" intensity=""
+    local batch="" backend="" gpu_explicit="" dual="" split="" clocks="{}" second="" secondary="" intensity=""
     local -a args=() opts=()
     [[ $login != *.* ]] || rig="${login#*.}"
     read -ra opts <<< "${CUSTOM_USER_CONFIG//$'\n'/ }"
@@ -53,6 +53,10 @@ nfm_config() {
                 value=${opt#*=}
                 [[ $value =~ ^[1-9][0-9]{0,2}$ && $value -le 600 ]] || { echo "Expected retry-pause=1..600" >&2; return 1; }
                 pause=$value ;;
+            nvidia-default=*|nvidia-core=*|nvidia-mem=*|nvidia-core-offset=*|nvidia-mem-offset=*|nvidia-power=*|amd-default=*|amd-core=*|amd-mem=*|amd-voltage-offset=*|amd-power=*|cclk=*|mclk=*|coff=*|moff=*|pl=*)
+                [[ ${opt#*=} =~ ^(\*|-?[0-9]{1,5})(,(\*|-?[0-9]{1,5}))*$ ]] || { echo "Expected whole numbers, with * to skip a GPU: $opt" >&2; return 1; }
+                clocks=$(jq -c --arg k "${opt%%=*}" --arg v "${opt#*=}" '.[$k]=$v' <<< "$clocks") || return 1 ;;
+            worker-per-gpu|--worker-per-gpu|worker-per-gpu=1) split=1 ;;
             watchdog=*) watchdog=${opt#*=}; [[ $watchdog =~ ^(0|[1-9][0-9]{0,5})$ && ( $watchdog == 0 || $watchdog -ge 30 ) ]] || return 1 ;;
             failback=*) failback=${opt#*=}; [[ $failback =~ ^(0|[1-9][0-9]{0,5})$ && ( $failback == 0 || $failback -ge 5 ) ]] || return 1 ;;
             cpu-backup=*) cpu_backup=${opt#*=}; [[ $cpu_backup =~ ^(stratum\+(ssl|tls|tcp)://)?[a-zA-Z0-9.-]+:[0-9]{1,5}$ ]] || return 1 ;;
@@ -62,7 +66,7 @@ nfm_config() {
             cpu-wallet=*) second=${opt#*=} ;;
             cpu-pool=*) secondary=${opt#*=} ;;
             intensity=*) intensity=${opt#*=} ; [[ $intensity == auto || $intensity =~ ^([1-9][0-9]?|100)(,([1-9][0-9]?|100))*$ ]] || return 1 ;;
-            batch=*) batch=${opt#*=} ; [[ $batch =~ ^(65536|131072|262144)$ ]] || return 1 ;;
+            batch=*) batch=${opt#*=} ; [[ $batch =~ ^(65536|131072|262144|524288|1048576|2097152|4194304)$ ]] || return 1 ;;
             backend=*) backend=${opt#*=} ; [[ $backend == cuda || $backend == opencl ]] || return 1 ;;
             devices=*) gpu_explicit=1; list=${opt#devices=} ;;
             threads=*) threads=${opt#threads=} ;;
@@ -165,18 +169,18 @@ nfm_config() {
         tmp=$(mktemp "$CUSTOM_CONFIG_FILENAME.XXXXXX") || return 1
         jq -cn --arg gpu "$algo" --arg cpu "$dual" --arg worker "${rig:0:24}" --arg address "$wallet" --arg second "$second" --arg pool "$pool" --arg secondary "$secondary" --arg devices "$list" --arg intensity "${intensity:-100}" --arg threads "$threads" --arg mode "$atho_mode" --arg backend "$backend" --arg batch "$batch" \
           --arg backup "$backup" --arg cpu_backup "$cpu_backup" --arg retries "$retries" --arg pause "$pause" --arg failback "$failback" \
-          --arg high "$high" --arg low "$low" --argjson watch "${watchdog:-90}" '
+          --arg high "$high" --arg low "$low" --argjson watch "${watchdog:-90}" --argjson split "${split:-0}" --argjson clocks "$clocks" '
         def recovery($b):
             (if $b=="" then {} else {backup_pool:$b} end)
             + (if $retries=="" then {} else {retries:($retries|tonumber)} end)
             + (if $pause=="" then {} else {retry_pause:($pause|tonumber)} end)
             + (if $failback=="" then {} else {failback:($failback|tonumber)} end);
-        {watchdog:$watch,gpu:(recovery($backup)
+        $clocks + (if $split==1 then {worker_per_gpu:true} else {} end) + {watchdog:$watch,gpu:(recovery($backup)
          + (if $high=="" then {} else {temp_stop:($high|tonumber)} end)
          + (if $low=="" then {} else {temp_resume:($low|tonumber)} end)
          + {coin:$gpu,address:$address,worker:$worker,pool:$pool,devices:$devices,intensity:$intensity}
          + (if $gpu=="atho" then {mode:$mode,backend:(if $backend=="" then "auto" else $backend end)}
-            elif $gpu=="vnm" then {backend:(if $backend=="" then "opencl" else $backend end),batch:(if $batch=="" then 65536 else ($batch|tonumber) end)}
+            elif $gpu=="vnm" then {backend:(if $backend=="" then "opencl" else $backend end)} + (if $batch=="" then {} else {batch:($batch|tonumber)} end)
             else {} end)),
          cpu:(recovery($cpu_backup) + {coin:$cpu,address:$second,worker:($worker+"_cpu")}
          + (if $secondary=="" then {} else {pool:$secondary} end)
@@ -186,9 +190,14 @@ nfm_config() {
     [[ -z $second && -z $secondary && -z $cpu_backup ]] || return 1
     case "$algo" in
         atho) args+=(--mode "$atho_mode" --backend "${backend:-auto}") ;;
-        vnm) args+=(--backend "${backend:-opencl}" --batch "${batch:-65536}") ;;
+        vnm) args+=(--backend "${backend:-opencl}")
+            [[ -z $batch ]] || args+=(--batch "$batch") ;;
     esac
     args+=(--watchdog "${watchdog:-60}")
+    while read -r key value; do
+        [[ -z $key ]] || args+=("--$key" "$value")
+    done < <(jq -r 'to_entries[] | "\(.key) \(.value)"' <<< "$clocks")
+    [[ -z $split ]] || args+=(--worker-per-gpu)
     [[ -z $backup ]] || args+=(--backup-pool "$backup")
     [[ -z $retries ]] || args+=(--retries "$retries")
     [[ -z $pause ]] || args+=(--retry-pause "$pause")

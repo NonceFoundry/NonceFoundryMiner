@@ -106,6 +106,22 @@ static inline uint swap32(uint x)
     return (x >> 24) | ((x >> 8) & 0x0000ff00u) | ((x << 8) & 0x00ff0000u) | (x << 24);
 }
 
+#ifdef IMN_RDNA4
+// 16 bytes of an item. RDNA 4 loads 256 bytes into its cache for an ordinary read, twice the
+// size of an item. Reads with system scope only move what was asked for: 46 instead of 25 MH/s
+// on the RX 9070 XT.
+static inline ulong2 item_half(__global const ulong2 *from)
+{
+#ifdef IMN_DIRECT
+    __global atomic_uint *p = (__global atomic_uint *)from;
+#define WORD(i) atomic_load_explicit(p + i, memory_order_relaxed, memory_scope_all_svm_devices)
+    return as_ulong2((uint4)(WORD(0), WORD(1), WORD(2), WORD(3)));
+#else
+    return *from;
+#endif
+}
+#endif
+
 // dataset:  32 words per item
 // header:   the 8 words of the block's pre-proof-of-work hash (little-endian words of its bytes)
 // target:   8 words, most significant first (big-endian words of the 32 target bytes)
@@ -131,7 +147,7 @@ __kernel void search(__global const ulong2 *dataset,
 {
     const uint iv[8] = {0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
                         0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u};
-    const ulong nonce = start_nonce + (ulong)(get_global_id(0)/8);
+    const ulong nonce = start_nonce + (ulong)get_global_id(0);
 
     // Seed: BLAKE3 of the 40-byte input, 64 bytes of output
     uint block[16];
@@ -143,19 +159,25 @@ __kernel void search(__global const ulong2 *dataset,
     uint seed[16];
     blake3_compress(iv, block, 40u, CHUNK_START | CHUNK_END | ROOT, seed);
 
-    // Eight lanes fetch a full 128-byte item, keeping only two mix words per lane.
+    // Eight lanes share the work on eight nonces, one nonce after another. Together they fetch
+    // the 128-byte items, keeping two mix words each; the BLAKE3 hashes before and after are
+    // done by one lane per nonce.
     uint tid=get_local_id(0), lane=tid%8, base=tid-lane;
     __local uint shared[2][64];
-    ulong2 m=(ulong2)(as_ulong((uint2)(seed[(lane*4)%16],seed[(lane*4+1)%16])),
-                      as_ulong((uint2)(seed[(lane*4+2)%16],seed[(lane*4+3)%16])));
+    __local uint4 seeds[64][4];
+    __local uint folds[64][8];
+    for(uint i=0;i<4;i++)seeds[tid][i]=vload4(i,seed);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for(uint n=0;n<8;n++){
+    ulong2 m=as_ulong2(seeds[base+n][lane&3]);
     for(uint r=0;r<NUM_DATASET_ACCESSES;r++){
 #ifdef IMN_RDNA4
         // Exchange item indices within each eight-lane team without a group barrier.
         uint offset = ((uint)m.x % DATASET_ITEMS);
         uint src = base << 2;
-        ulong2 a = ITEM((uint)__builtin_amdgcn_ds_bpermute(src, offset))[lane];
-        ulong2 b = ITEM((uint)__builtin_amdgcn_ds_bpermute(src + 4, offset))[lane];
-        ulong2 c = ITEM((uint)__builtin_amdgcn_ds_bpermute(src + 8, offset))[lane];
+        ulong2 a = item_half(ITEM((uint)__builtin_amdgcn_ds_bpermute(src, offset)) + lane);
+        ulong2 b = item_half(ITEM((uint)__builtin_amdgcn_ds_bpermute(src + 4, offset)) + lane);
+        ulong2 c = item_half(ITEM((uint)__builtin_amdgcn_ds_bpermute(src + 8, offset)) + lane);
 #else
         shared[r&1][tid]=(uint)m.x;
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -166,11 +188,12 @@ __kernel void search(__global const ulong2 *dataset,
         m=a*as_ulong2((as_uint4(m)*0x01000193u)^as_uint4(b))+(m^c);
     }
     uint4 w=as_uint4(m);
-    shared[0][tid]=fnv1(fnv1(fnv1(w.x,w.y),w.z),w.w);
+    folds[base+n][lane]=fnv1(fnv1(fnv1(w.x,w.y),w.z),w.w);
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
-    if(lane || get_global_id(0)/8>=count)return;
+    if(get_global_id(0)>=count)return;
     uint folded[16];
-    for(int i=0;i<8;i++)folded[i]=shared[0][base+i];
+    for(int i=0;i<8;i++)folded[i]=folds[tid][i];
     for (int i = 8; i < 16; i++) folded[i] = 0u;
 
     // Result: BLAKE3 of the 64-byte seed followed by the 32-byte folded mix (two blocks, one chunk)

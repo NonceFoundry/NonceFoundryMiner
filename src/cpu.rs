@@ -398,6 +398,7 @@ impl Miner {
                     .name(format!("yespower-{index}"))
                     .spawn(move || {
                         bind_worker(worker_mask(mask, index));
+                        yield_to_others();
                         let duty = std::env::var("NFM_CPU_DUTY").ok()
                             .and_then(|s| s.parse::<u32>().ok())
                             .filter(|n| (1..=100).contains(n)).unwrap_or(100);
@@ -729,6 +730,21 @@ fn separate_cpu_masks() {
     assert_eq!(worker_mask(0x501, 0), 1);
     assert_eq!(worker_mask(0x501, 1), 0x100);
     assert_eq!(worker_mask(0x501, 2), 0x400);
+}
+
+/// Lowers the priority of a CPU mining thread. The threads that feed the GPUs need the CPU for
+/// an instant between batches, and a card stands idle for as long as they wait for it.
+fn yield_to_others() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::*;
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+    // On Linux the nice value belongs to the thread, not the whole process
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 15);
+    }
 }
 
 fn bind_worker(_mask: usize) {

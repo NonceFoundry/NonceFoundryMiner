@@ -22,7 +22,7 @@ use opencl3::kernel::{ExecuteKernel, Kernel};
 use opencl3::memory::{Buffer, CL_MEM_READ_ONLY, CL_MEM_READ_WRITE};
 use opencl3::platform::get_platforms;
 use opencl3::program::Program;
-use opencl3::types::{cl_uint, cl_ulong, CL_BLOCKING};
+use opencl3::types::{cl_uint, cl_ulong, CL_BLOCKING, CL_NON_BLOCKING};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -103,9 +103,9 @@ struct Args {
     /// Use the RX 9070 XT efficiency preset.
     #[arg(long,conflicts_with_all = ["intensity", "power"])]
     eco: bool,
-    /// Nonces per batch, as a power of two
-    #[arg(short, long, default_value_t = 18)]
-    intensity: u32,
+    /// Nonces per batch, as a power of two. Chosen to suit the card unless given
+    #[arg(short, long)]
+    intensity: Option<u32>,
 
     /// Dataset size for --benchmark: "full" (4.6 GB, the public networks) or "dev" (32 MB,
     /// private test networks). When mining, the size comes from the node or the pool.
@@ -216,8 +216,42 @@ impl Dataset {
     }
 }
 
+type Found = [cl_uint; 1 + 2 * MAX_RESULTS];
+static NONE_FOUND: [cl_uint; 1] = [0];
+
+const DEFAULT_INTENSITY: u32 = 18;
+
+/// The largest power of two searched within 25 ms at `rate` hashes a second.
+fn batch_for(rate: f64) -> usize {
+    let fits = (rate * 0.025).max(1.0).log2() as u32;
+    1 << fits.clamp(16, 22)
+}
+
+/// The job a batch was searched for.
+#[derive(Clone)]
+struct Job {
+    id: String,
+    pre_pow_hash: Hash,
+    target: [u8; 32],
+}
+
+/// A batch the card is working on.
+struct Running {
+    slot: usize,
+    done: opencl3::event::Event,
+    job: Arc<Job>,
+    nonces: usize,
+}
+
+/// A finished batch: its job, the nonces reported and how many were searched.
+type Batch = (Arc<Job>, Vec<u64>, usize);
+
 /// A graphics card holding the dataset and ready to search nonces.
 struct GpuSearcher {
+    /// Two batches at a time, so the card starts the next one without waiting for the CPU
+    slots: [(Buffer<cl_uint>, Box<Found>); 2],
+    running: std::collections::VecDeque<Running>,
+    finished: Instant,
     queue: CommandQueue,
     kernel: Kernel,
     dataset: Dataset,
@@ -226,6 +260,8 @@ struct GpuSearcher {
     target: Buffer<cl_uint>,
     results: Buffer<cl_uint>,
     duty: u8,
+    /// Nonces in each batch
+    batch: usize,
     /// Set when the card reported an error. Its memory is not trusted afterwards.
     failed: bool,
     // Dropped last: the buffers and queue above belong to it
@@ -314,7 +350,7 @@ impl GpuSearcher {
         // divides by it far faster than one handed it at run time
         let items = words / 32;
         let rdna4 = device.vendor_id().ok() == Some(0x1002)
-            && device.name().is_ok_and(|name| name.trim() == "gfx1201");
+            && device.name().is_ok_and(|name| matches!(name.trim(), "gfx1200" | "gfx1201"));
         // Lets the split layout be tested on cards that do not need it
         let limit = match std::env::var("NFM_MAX_BUFFER_MB").ok().and_then(|mb| mb.parse::<u64>().ok()) {
             Some(mb) => mb << 20,
@@ -329,16 +365,20 @@ impl GpuSearcher {
         let options = format!("-D DATASET_ITEMS={items}u -D PARTS={parts} -D PART_BITS={bits}");
         let compile = |flags: &str| Program::create_and_build_from_source(&context, KERNEL_SOURCE, flags);
         let program = if rdna4 {
-            match compile(&format!("{options} -D IMN_RDNA4")) {
-                Ok(program) => {
-                    println!("[+] IMN OpenCL: wave exchange");
-                    Ok(program)
-                }
-                Err(_) => {
-                    eprintln!("IMN wave exchange unavailable, using portable OpenCL");
-                    compile(&options)
-                }
+            let direct = compile(&format!("{options} -cl-std=CL2.0 -D IMN_RDNA4 -D IMN_DIRECT"));
+            if direct.is_ok() {
+                println!("[+] IMN OpenCL: RDNA 4 direct reads");
             }
+            direct.or_else(|_| {
+                let plain = compile(&format!("{options} -D IMN_RDNA4"));
+                if plain.is_ok() {
+                    println!("[+] IMN OpenCL: wave exchange");
+                }
+                plain
+            }).or_else(|_| {
+                eprintln!("IMN wave exchange unavailable, using portable OpenCL");
+                compile(&options)
+            })
         } else {
             compile(&options)
         }.map_err(|log| format!("the OpenCL kernel did not compile:\n{}", log))?;
@@ -346,7 +386,7 @@ impl GpuSearcher {
 
         // SAFETY: each buffer is created with no host pointer and written from a slice of
         // exactly the length it was created with.
-        let (dataset, header, target, results) = unsafe {
+        let (dataset, header, target, results, slots) = unsafe {
             let mut dataset = Dataset::create(&context, items, bits, parts)?;
             fill(&context, &queue, &mut dataset)?;
             let header = Buffer::<cl_uint>::create(&context, CL_MEM_READ_ONLY, 8, ptr::null_mut())?;
@@ -364,10 +404,18 @@ impl GpuSearcher {
                 &[0; 1 + 2 * MAX_RESULTS],
                 &[],
             )?;
-            (dataset, header, target, results)
+            let slot = || -> Result<_, Error> {
+                let mut buffer = Buffer::<cl_uint>::create(&context, CL_MEM_READ_WRITE, 1 + 2 * MAX_RESULTS, ptr::null_mut())?;
+                queue.enqueue_write_buffer(&mut buffer, CL_BLOCKING, 0, &[0; 1 + 2 * MAX_RESULTS], &[])?;
+                Ok((buffer, Box::new([0; 1 + 2 * MAX_RESULTS])))
+            };
+            (dataset, header, target, results, [slot()?, slot()?])
         };
 
         Ok(Self {
+            slots,
+            running: Default::default(),
+            finished: Instant::now(),
             queue,
             kernel,
             dataset,
@@ -376,6 +424,7 @@ impl GpuSearcher {
             target,
             results,
             duty: 100,
+            batch: 1 << DEFAULT_INTENSITY,
             failed: false,
             _program: program,
             _context: context,
@@ -411,9 +460,30 @@ impl GpuSearcher {
         Ok(())
     }
 
+    /// Picks the largest batch the card finishes in about 25 ms. Longer ones keep it busy when
+    /// the CPU is slow to answer; much longer ones waste work each time a new block arrives.
+    fn fit_batch(&mut self) -> Result<(), Error> {
+        const TRIAL: usize = 1 << DEFAULT_INTENSITY;
+        self.set_work(&Hash::from_bytes([1; 32]), &[0; 32])?;
+        // The fastest of several: a busy CPU only ever makes a batch look slower
+        let mut best = Duration::MAX;
+        for i in 0..8 {
+            let started = Instant::now();
+            self.search_burst((i * TRIAL) as u64, TRIAL)?;
+            best = best.min(started.elapsed());
+        }
+        self.batch = batch_for(TRIAL as f64 / best.as_secs_f64());
+        Ok(())
+    }
+
     /// Limits the card to working `percent` of the time.
     fn set_power(&mut self, percent: u8) {
         self.duty = percent.clamp(10, 100);
+    }
+
+    /// Pacing and power tuning need to time each batch on its own.
+    fn can_queue(&self) -> bool {
+        self.duty == 100 && !crate::power::tuning() && crate::power::duty(100) == 100
     }
 
     fn search(&mut self, start_nonce: u64, count: usize) -> Result<Vec<u64>, Error> {
@@ -444,6 +514,64 @@ impl GpuSearcher {
         Ok(found)
     }
 
+    /// Queues a batch for the work last set. Returns an earlier one once two are queued.
+    fn search_queued(&mut self, start_nonce: u64, count: usize, job: &Arc<Job>) -> Result<Option<Batch>, Error> {
+        let result = self.queue_batch(start_nonce, count, job);
+        self.failed |= result.is_err();
+        result
+    }
+
+    fn queue_batch(&mut self, start_nonce: u64, count: usize, job: &Arc<Job>) -> Result<Option<Batch>, Error> {
+        if self.running.is_empty() {
+            self.finished = Instant::now();
+        }
+        let done = if self.running.len() == self.slots.len() { self.oldest()? } else { None };
+        let slot = (0..self.slots.len()).find(|i| self.running.iter().all(|r| r.slot != *i)).unwrap_or(0);
+        let (buffer, found) = &mut self.slots[slot];
+        // SAFETY: the arguments match the kernel's parameters in order and type. The results
+        // are read into a boxed array that is left alone until the batch is taken back, and
+        // the queue is emptied before the array is dropped.
+        let event = unsafe {
+            if found[0] != 0 {
+                self.queue.enqueue_write_buffer(buffer, CL_NON_BLOCKING, 0, &NONE_FOUND, &[])?;
+            }
+            let mut run = ExecuteKernel::new(&self.kernel);
+            for part in &self.dataset.parts {
+                run.set_arg(part);
+            }
+            run.set_arg(&self.dataset_items)
+                .set_arg(&self.header)
+                .set_arg(&(start_nonce as cl_ulong))
+                .set_arg(&self.target)
+                .set_arg(&*buffer)
+                .set_arg(&(count as u32))
+                .set_global_work_size(count.next_multiple_of(64))
+                .set_local_work_size(64)
+                .enqueue_nd_range(&self.queue)?;
+            self.queue.enqueue_read_buffer(buffer, CL_NON_BLOCKING, 0, &mut found[..], &[])?
+        };
+        self.running.push_back(Running { slot, done: event, job: job.clone(), nonces: count });
+        self.queue.flush()?;
+        Ok(done)
+    }
+
+    /// Waits for the oldest queued batch.
+    fn oldest(&mut self) -> Result<Option<Batch>, Error> {
+        let Some(run) = self.running.pop_front() else { return Ok(None) };
+        if let Err(e) = run.done.wait() {
+            self.failed = true;
+            return Err(e.into());
+        }
+        crate::power::finish(self.finished, run.nonces, 100);
+        self.finished = Instant::now();
+        let found = &self.slots[run.slot].1;
+        // More hits than fit means a very low difficulty; the ones that fit are enough
+        let hits = (0..(found[0] as usize).min(MAX_RESULTS))
+            .map(|i| found[1 + 2 * i] as u64 | (found[2 + 2 * i] as u64) << 32)
+            .collect();
+        Ok(Some((run.job, hits, run.nonces)))
+    }
+
     fn search_burst(&mut self, start_nonce: u64, count: usize) -> Result<Vec<u64>, Error> {
         let mut found = [0 as cl_uint; 1 + 2 * MAX_RESULTS];
         // SAFETY: the arguments match the kernel's parameters in order and type, and the
@@ -459,7 +587,7 @@ impl GpuSearcher {
                 .set_arg(&self.target)
                 .set_arg(&self.results)
                 .set_arg(&(count as u32))
-                .set_global_work_size(count.div_ceil(8) * 64)
+                .set_global_work_size(count.next_multiple_of(64))
                 .set_local_work_size(64)
                 .enqueue_nd_range(&self.queue)?;
             self.queue
@@ -492,6 +620,13 @@ impl GpuSearcher {
     }
 }
 
+impl Drop for GpuSearcher {
+    fn drop(&mut self) {
+        // The card may still be writing into the slots
+        let _ = self.queue.finish();
+    }
+}
+
 pub fn launch(mut cli: Vec<String>) -> anyhow::Result<()> {
     use anyhow::ensure;
     for arg in cli.iter_mut().skip(1) {
@@ -510,14 +645,14 @@ pub fn launch(mut cli: Vec<String>) -> anyhow::Result<()> {
         args.profile,
         Some(crate::power::Profile::Auto | crate::power::Profile::Balanced)
     ) {
-        args.intensity = 18;
+        args.intensity = Some(DEFAULT_INTENSITY);
     }
     if args.eco {
-        args.intensity = 18;
+        args.intensity = Some(DEFAULT_INTENSITY);
         args.power = 69;
     }
     ensure!(
-        (10..=24).contains(&args.intensity),
+        (10..=24).contains(&args.intensity.unwrap_or(DEFAULT_INTENSITY)),
         "IMN intensity must be in 10..=24"
     );
     validate_settings(&args)?;
@@ -582,7 +717,6 @@ fn run(args: Args) -> Result<(), Error> {
     println!("[*] Card: {}", crate::gpu::label(device).unwrap_or_default());
 
     crate::power::start(&device, args.profile, args.power, true);
-    let batch = 1usize << args.intensity.min(30);
 
     if let Some(server) = &args.stratum {
         if args.address.is_none() {
@@ -591,9 +725,23 @@ fn run(args: Args) -> Result<(), Error> {
         let mut active = server;
         let mut failures = 0;
         let mut loaded = None;
+        let mut view = None;
+        let mut clock = crate::pool::FeeClock::default();
         loop {
-            match mine_stratum(device, active, &args, batch, &mut loaded) {
+            if let Some(developer) = crate::pool::IMN.developer_address.filter(|_| clock.due()) {
+                let account = format!("{developer}.dev");
+                let result = mine_stratum(device, crate::pool::IMN.default_pool, &args, &mut loaded, &mut view, &mut clock, Some(&account));
+                clock.reset();
+                match result {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e.is::<Turn>() => {}
+                    Err(e) => println!("[*] Fee unavailable ({e}), returning to user"),
+                }
+                continue;
+            }
+            match mine_stratum(device, active, &args, &mut loaded, &mut view, &mut clock, None) {
                 Ok(()) => return Ok(()),
+                Err(e) if e.is::<Turn>() => {}
                 Err(e) if e.is::<PrimaryReady>() => {
                     active = server;
                     failures = 0;
@@ -624,7 +772,7 @@ fn run(args: Args) -> Result<(), Error> {
             "dev" => PowParams::dev(),
             other => return Err(format!("unknown --pow-size {}", other).into()),
         };
-        let (mut gpu, pow) = load(device, params, Hash::from_hex(MAINNET_GENESIS)?, &args)?;
+        let (mut gpu, _) = load(device, params, Hash::from_hex(MAINNET_GENESIS)?, &args)?;
         if args.measure || args.efficiency_test {
             gpu.set_work(&Hash::from_bytes([1; 32]), &[0; 32])?;
             let levels: &[u32] = if args.eco { &[] } else { &[17, 19, 20] };
@@ -634,14 +782,14 @@ fn run(args: Args) -> Result<(), Error> {
                 crate::efficiency::COARSE_DUTIES
             };
             return crate::efficiency::sweep(
-                args.measure.then_some((batch, args.power)),
+                args.measure.then_some((gpu.batch, args.power)),
                 1 << 18,
                 levels,
                 duties,
                 |nonce, n| gpu.search_burst(nonce, n).map(|_| ()),
             );
         }
-        return benchmark(&mut gpu, &pow, batch, args.bench.unwrap_or(10));
+        return benchmark(&mut gpu, args.bench.unwrap_or(10));
     };
 
     if args.rpc_token.is_some() && node.starts_with("http://") && !is_this_machine(node) {
@@ -662,7 +810,7 @@ fn run(args: Args) -> Result<(), Error> {
         node,
         info["network"].as_str().unwrap_or("unknown network")
     );
-    mine(&mut gpu, &pow, node, &args, batch)
+    mine(&mut gpu, &pow, node, &args)
 }
 
 /// The dataset sizes a node reports for its network. A node from before it reported them
@@ -871,6 +1019,12 @@ fn load(
 
 fn with_power(mut gpu: GpuSearcher, args: &Args) -> GpuSearcher {
     gpu.set_power(args.power);
+    match args.intensity {
+        Some(power) => gpu.batch = 1 << power,
+        // Pacing works best with short batches
+        None if args.power < 100 => {}
+        None => gpu.failed |= gpu.fit_batch().is_err(),
+    }
     gpu
 }
 
@@ -948,18 +1102,28 @@ fn check_against_cpu(gpu: &mut GpuSearcher, pow: &HallmarkPow) -> Result<(), Err
 }
 
 /// Measures the card's hashrate. `load` has already compared it with the CPU.
-fn benchmark(gpu: &mut GpuSearcher, _pow: &HallmarkPow, batch: usize, seconds: u64) -> Result<(), Error> {
+fn benchmark(gpu: &mut GpuSearcher, seconds: u64) -> Result<(), Error> {
+    let batch = gpu.batch;
     let header = Hash::from_bytes([0x01; 32]);
     // An unreachable target, so every batch runs in full
     gpu.set_work(&header, &[0u8; 32])?;
-    gpu.search(0, batch)?;
-    let started = Instant::now();
-    let mut hashes = 0u64;
+    let job = Arc::new(Job { id: String::new(), pre_pow_hash: header, target: [0; 32] });
     let mut nonce = 0u64;
-    while started.elapsed() < Duration::from_secs(seconds) {
-        gpu.search(nonce, batch)?;
+    let mut started = Instant::now();
+    let mut hashes = 0u64;
+    let mut warm = false;
+    while !warm || started.elapsed() < Duration::from_secs(seconds) {
+        let done = if gpu.can_queue() {
+            gpu.search_queued(nonce, batch, &job)?.map_or(0, |(_, _, nonces)| nonces)
+        } else {
+            gpu.search(nonce, batch)?;
+            batch
+        };
         nonce += batch as u64;
-        hashes += batch as u64;
+        hashes += done as u64;
+        if !warm && done > 0 {
+            (warm, hashes, started) = (true, 0, Instant::now());
+        }
     }
     println!(
         "[+] {:.2} MH/s ({} hashes in {:.1?})",
@@ -986,6 +1150,44 @@ struct StratumWork {
     stale: u64,
     ms: u128,
     total_ms: u128,
+}
+
+/// Shares a working card would have found, on average, before its silence is looked into.
+/// A healthy card gets there by bad luck about once in 160 000 shares.
+const SILENT_SHARES: f64 = 12.0;
+
+/// Notices a card that keeps hashing but no longer finds valid shares.
+#[derive(Default)]
+struct Watch {
+    /// Shares expected since the last valid one
+    due: f64,
+    wrong: u32,
+    checks: u32,
+}
+
+impl Watch {
+    fn searched(&mut self, nonces: usize, target: &[u8; 32]) {
+        let chance = target.iter().rev().fold(0.0, |sum, &byte| (sum + f64::from(byte)) / 256.0);
+        self.due += nonces as f64 * chance;
+    }
+
+    fn valid(&mut self) {
+        self.due = 0.0;
+        self.checks = 0;
+    }
+
+    fn suspicious(&self) -> bool {
+        self.wrong >= 3 || self.due >= SILENT_SHARES * f64::from(self.checks + 1)
+    }
+
+    /// The card passed a check. Returns false if it has been silent too long regardless.
+    fn passed(&mut self) -> bool {
+        self.wrong = 0;
+        if self.due >= SILENT_SHARES * f64::from(self.checks + 1) {
+            self.checks += 1;
+        }
+        self.checks < 3
+    }
 }
 
 /// Longest message accepted from a Stratum server. Its replies and jobs are a few hundred
@@ -1016,6 +1218,19 @@ impl std::fmt::Display for PrimaryReady {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {f.write_str("IMN primary available")}
 }
 impl std::error::Error for PrimaryReady {}
+/// The developer's turn begins or is over; not a fault of the connection.
+#[derive(Debug)]
+struct Turn;
+impl std::fmt::Display for Turn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {f.write_str("IMN fee turn")}
+}
+impl std::error::Error for Turn {}
+/// Statistics of the user's pool. They outlive the connection, so a developer turn keeps them.
+struct View {
+    server: String,
+    board: Arc<crate::rig::Board>,
+    stats: crate::Stats,
+}
 
 // A TCP accept alone does not establish that the primary is serving this network.
 fn probe(server: &str, genesis: &str) -> Result<bool, Error> {
@@ -1045,20 +1260,28 @@ fn mine_stratum(
     device: &Device,
     server: &str,
     args: &Args,
-    batch: usize,
     loaded: &mut Option<Loaded>,
+    view: &mut Option<View>,
+    clock: &mut crate::pool::FeeClock,
+    developer: Option<&str>,
 ) -> Result<(), Error> {
-    let address = args
-        .address
-        .as_deref()
+    let turn = developer.is_some();
+    let address = developer
+        .or(args.address.as_deref())
         .ok_or("--stratum needs --address, the address to be paid")?;
-    let stream = TcpStream::connect(server)
-        .map_err(|e| format!("could not connect to {}: {}", server, e))?;
+    let stream = if turn {
+        use std::net::ToSocketAddrs;
+        let addr = server.to_socket_addrs()?.next().ok_or("Missing pool address")?;
+        TcpStream::connect_timeout(&addr, Duration::from_secs(4))
+    } else {
+        TcpStream::connect(server)
+    }
+    .map_err(|e| format!("could not connect to {}: {}", server, e))?;
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     // A pool sends new work every few seconds; one silent this long is gone, so reconnect
     // rather than hash stale work
-    stream.set_read_timeout(Some(STRATUM_SILENCE))?;
+    stream.set_read_timeout(Some(if turn { Duration::from_secs(20) } else { STRATUM_SILENCE }))?;
     struct Session(TcpStream);
     impl Drop for Session {
         fn drop(&mut self) { let _ = self.0.shutdown(std::net::Shutdown::Both); }
@@ -1107,15 +1330,23 @@ fn mine_stratum(
         return Err("Wrong IMN network".into());
     }
     if !loaded.as_ref().is_some_and(|l| l.genesis == genesis && l.params == params && !l.gpu.failed) {
+        if turn {
+            return Err("another network".into());
+        }
         // Free the card's memory before filling it again
         *loaded = None;
         let (gpu, pow) = load(device, params, genesis, args)?;
         *loaded = Some(Loaded { genesis, params, gpu, pow });
     }
     let Loaded { gpu, pow, .. } = loaded.as_mut().unwrap();
+    let batch = gpu.batch;
+    // Batches of an earlier connection
+    while gpu.oldest()?.is_some() {}
 
     send(json!({ "id": 2, "method": "mining.authorize", "params": [address, "x"] }))?;
-    println!("[+] Connected to {}", server);
+    if !turn {
+        println!("[+] Connected to {}", server);
+    }
 
     // A reader thread keeps the latest work; the search loop below picks it up between batches
     let work = Arc::new(Mutex::new(StratumWork::default()));
@@ -1191,6 +1422,7 @@ fn mine_stratum(
     let bus = crate::gpu::bus(device);
     let id = args.device;
     let mode = match pool.port { 19461 => "pplns", 19462 => "solo", _ => "custom" };
+    if !turn && view.as_ref().is_none_or(|v| v.server != server) {
     let board = crate::rig::Board::new(
         vec![(id, name.clone(), bus, device.vendor_id()? == 0x10de)],
         format!("IMN / {}",mode.to_uppercase()), crate::colors(), args.print_time,
@@ -1205,8 +1437,28 @@ fn mine_stratum(
     stats.account.select(pool.own() && std::env::var("NFM_POOL_STATS").as_deref()==Ok("1"),mode);
     stats.shared = Some(Arc::new(crate::multi::Allocator::with_board(board.clone())));
     stats.print_every = Duration::from_secs(args.print_time);
+    stats.fee_recipient = stats.fee_recipient.filter(|_| genesis.to_hex() == MAINNET_GENESIS);
+    println!("[*] Dev fee {}", stats.fee_label());
+    *view = Some(View { server: server.to_owned(), board, stats });
+    }
+    let View { board, stats, .. } = view.as_mut().ok_or("no user session yet")?;
+    stats.audit.add(stats.work);
+    stats.donation = turn;
+    stats.audit.current_fee = turn;
+    stats.audit.paying = stats.fee_recipient.is_some();
+    stats.endpoint = pool.label();
+    if turn {
+        stats.event("Dev fee 1% / NonceFoundry PPLNS");
+    }
+    let paying = stats.fee_recipient.is_some();
+    // Shares and hashes of earlier connections
+    let (good, bad, stale, work_before, ms_before) =
+        (stats.good, stats.bad, stats.stale, stats.work, stats.total_ms);
+    let mut developed = Duration::ZERO;
+    let mut finished = Instant::now();
+    let connected = Instant::now();
     let reconnect = crate::monitor::RECONNECT.load(std::sync::atomic::Ordering::Relaxed);
-    let started = Instant::now();
+    let started = stats.start;
     let mut hashes: u64 = 0;
     let mut next_id: u64 = 3;
     // This connection's nonces all start with the extranonce; the rest counts up
@@ -1214,8 +1466,11 @@ fn mine_stratum(
     let mut last_probe = Instant::now();
     let mut probe_task: Option<std::thread::JoinHandle<bool>> = None;
     let mut loaded_version = 0;
-    let mut current: Option<(String, Hash, [u8; 32])> = None;
+    let mut current: Option<Arc<Job>> = None;
+    let mut watch = Watch::default();
+    let mut leaving: Option<Instant> = None;
     loop {
+        let pending;
         {
             let work = work.lock().unwrap();
             if work.disconnected {
@@ -1225,17 +1480,31 @@ fn mine_stratum(
                 loaded_version = work.version;
                 if let (Some(pre_pow_hash), Some(target)) = (work.pre_pow_hash, work.target) {
                     gpu.set_work(&pre_pow_hash, &target)?;
-                    current = Some((work.job_id.clone(), pre_pow_hash, target));
+                    current = Some(Arc::new(Job { id: work.job_id.clone(), pre_pow_hash, target }));
                 }
             }
-            stats.good = work.accepted;
-            stats.stale = work.stale;
-            stats.bad = work.rejected - work.stale;
-            stats.ms = work.ms;
-            stats.total_ms = work.total_ms;
+            pending = (next_id - 3).saturating_sub(work.accepted + work.rejected);
+            if !turn {
+                stats.good = good + work.accepted;
+                stats.stale = stale + work.stale;
+                stats.bad = bad + work.rejected - work.stale;
+                stats.ms = work.ms;
+                stats.total_ms = ms_before + work.total_ms;
+            }
             stats.jobs = loaded_version;
         }
-        if args.duration.is_none() && args.failback > 0 && args.stratum.as_deref()!=Some(server) {
+        if turn && (current.is_none() && connected.elapsed().as_secs() >= 20 || connected.elapsed().as_secs() >= 180) {
+            return Err("no work in time".into());
+        }
+        if if turn { developed >= crate::pool::FeeClock::SLOT } else { clock.due() } {
+            // Let the last shares be answered before leaving
+            if pending > 0 && leaving.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(1) {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            return Err(Box::new(Turn));
+        }
+        if !turn && args.duration.is_none() && args.failback > 0 && args.stratum.as_deref()!=Some(server) {
             if probe_task.as_ref().is_some_and(|t|t.is_finished()) {
                 if probe_task.take().unwrap().join().unwrap_or(false) {return Err(Box::new(PrimaryReady));}
             }
@@ -1251,9 +1520,8 @@ fn mine_stratum(
             return Err("Manual reconnect".into());
         }
         let paused = board.pause(id);
-        stats.work = hashes;
+        stats.work = work_before + hashes;
         stats.imn_power = gpu.duty;
-        let pending = (next_id - 3).saturating_sub(stats.good + stats.bad + stats.stale);
         if pending >= 1024 {return Err("Too many unanswered shares".into());}
         stats.show(&name, pending as usize, paused.unwrap_or(if current.is_some() {"Mining"} else {"Waiting"}));
         board.tick(false);
@@ -1270,39 +1538,66 @@ fn mine_stratum(
                 drop(w);
                 std::thread::sleep(Duration::from_millis(10));
             }
-            let work = work.lock().unwrap();
+            let _work = work.lock().unwrap();
             println!(
                 "[*] Finished: {} shares accepted, {} rejected, {:.2} MH/s average",
-                work.accepted,
-                work.rejected,
-                hashes as f64 / started.elapsed().as_secs_f64() / 1e6
+                stats.good,
+                stats.bad + stats.stale,
+                stats.work as f64 / started.elapsed().as_secs_f64() / 1e6
             );
             return Ok(());
         }
         if paused.is_some() {
+            // Their job will be old by the time mining resumes
+            while gpu.oldest()?.is_some() {}
             std::thread::sleep(Duration::from_millis(100));
             continue;
         }
         let adjust = crate::monitor::ADJUST.load(std::sync::atomic::Ordering::Relaxed);
         gpu.set_power((i32::from(args.power) + adjust).clamp(10,100) as u8);
-        let Some((job_id, pre_pow_hash, target)) = &current else {
+        let Some(job) = &current else {
             std::thread::sleep(Duration::from_millis(50));
             continue;
         };
 
         let start_nonce = (extranonce as u64) << 48 | counter;
-        let candidates = gpu.search(start_nonce, batch)?;
-        counter = (counter + batch as u64) & 0x0000_ffff_ffff_ffff;
-        hashes += batch as u64;
+        let done = if gpu.can_queue() {
+            gpu.search_queued(start_nonce, batch, job)?
+        } else {
+            // The batch searched here takes its turn after those still queued
+            match gpu.oldest()? {
+                Some(done) => {
+                    counter = counter.wrapping_sub(batch as u64);
+                    Some(done)
+                }
+                None => Some((job.clone(), gpu.search(start_nonce, batch)?, batch)),
+            }
+        };
+        counter = counter.wrapping_add(batch as u64) & 0x0000_ffff_ffff_ffff;
+        let Some((job, candidates, searched)) = done else { continue };
+        let Job { id: job_id, pre_pow_hash, target } = &*job;
+        hashes += searched as u64;
+        let busy = finished.elapsed().min(Duration::from_secs(1));
+        finished = Instant::now();
+        if turn {
+            developed += busy;
+        } else if paying {
+            clock.add(busy);
+        }
+        watch.searched(searched, target);
         // Private devnet can solve multiple blocks per batch. Only send one per tip.
         let dev = params.light_cache_items == PowParams::dev().light_cache_items;
         for nonce in candidates {
             let digest = pow.calculate_hash(pre_pow_hash, nonce).0;
             if digest > *target {
                 eprintln!("[-] The card reported nonce {} but the CPU rejects it; check the card and driver", nonce);
+                watch.wrong += 1;
                 continue;
             }
-            stats.audit.best = stats.audit.best.max(crate::monitor::difficulty(&digest));
+            watch.valid();
+            if !turn {
+                stats.audit.best = stats.audit.best.max(crate::monitor::difficulty(&digest));
+            }
             work.lock().unwrap().sent.insert(next_id, Instant::now());
             send(
                 json!({ "id": next_id, "method": "mining.submit", "params": [address, job_id, format!("{:016x}", nonce)] }),
@@ -1311,6 +1606,19 @@ fn mine_stratum(
             if dev {
                 std::thread::sleep(Duration::from_millis(250));
                 break;
+            }
+        }
+        if watch.suspicious() {
+            eprintln!("[!] GPU {id} finds no valid shares. Checking it against the CPU.");
+            let checked = check_against_cpu(gpu, pow);
+            if checked.is_err() || !watch.passed() {
+                // Reconnecting fills the card's memory again
+                gpu.failed = true;
+                let why = checked.err().map_or_else(|| "no shares for too long".into(), |e| e.to_string());
+                return Err(format!("GPU {id} gives wrong results ({why}). Rebuilding its dataset; lower the overclock if this repeats").into());
+            }
+            if let Some(job) = &current {
+                gpu.set_work(&job.pre_pow_hash, &job.target)?;
             }
         }
     }
@@ -1322,8 +1630,8 @@ fn mine(
     pow: &HallmarkPow,
     node: &str,
     args: &Args,
-    batch: usize,
 ) -> Result<(), Error> {
+    let batch = gpu.batch;
     let template_url = match &args.address {
         Some(address) => format!("{}/api/v1/mining/template?address={}", node, address),
         None => format!("{}/api/v1/mining/template", node),
@@ -1464,7 +1772,7 @@ mod tests {
         assert!(is_this_machine("http://127.0.0.1:18556"));
         assert!(is_this_machine("http://localhost:18556/"));
         assert!(is_this_machine("http://[::1]:18556"));
-        assert!(!is_this_machine("http://192.168.1.69:18556"));
+        assert!(!is_this_machine("http://192.168.0.2:18556"));
         assert!(!is_this_machine("http://node.example:18556"));
     }
 }
@@ -1542,7 +1850,7 @@ pub fn config_args_for(section: &Value, bench: Option<u64>) -> anyhow::Result<Ve
     }
     let parsed = Args::try_parse_from(check)?;
     validate_settings(&parsed)?;
-    ensure!((10..=24).contains(&parsed.intensity), "Invalid intensity");
+    ensure!((10..=24).contains(&parsed.intensity.unwrap_or(DEFAULT_INTENSITY)), "Invalid intensity");
     if bench.is_some() { return Ok(args); }
     let addr = parsed.address.context("IMN address required")?;
 
@@ -1568,7 +1876,7 @@ pub fn config_args_for(section: &Value, bench: Option<u64>) -> anyhow::Result<Ve
             "Invalid worker"
         );
     }
-    ensure!((10..=24).contains(&parsed.intensity), "Invalid intensity");
+    ensure!((10..=24).contains(&parsed.intensity.unwrap_or(DEFAULT_INTENSITY)), "Invalid intensity");
     if let Some(g) = parsed.expect_genesis {
         ensure!(Hash::from_hex(&g).is_ok(), "Invalid genesis");
     }
@@ -1672,6 +1980,36 @@ mod upload_tests {
         assert_eq!(layout(2_047), Some((23, 5)));
         assert_eq!(layout(1_536), Some((23, 5))); // 6 GB
         assert_eq!(layout(1_000), None);
+    }
+
+    #[test]
+    fn silent_cards_are_checked() {
+        let mut target = [0u8; 32];
+        target[2] = 1; // one nonce in 2^24
+        let mut watch = Watch::default();
+        watch.searched(1 << 24, &target);
+        assert!((watch.due - 1.0).abs() < 1e-9 && !watch.suspicious());
+        watch.searched(11 << 24, &target);
+        assert!(watch.suspicious());
+        // Bad luck: the card is fine, so the next check comes later
+        assert!(watch.passed() && !watch.suspicious());
+        watch.searched(12 << 24, &target);
+        assert!(watch.suspicious() && watch.passed());
+        watch.searched(12 << 24, &target);
+        assert!(watch.suspicious() && !watch.passed());
+        watch.valid();
+        assert!(!watch.suspicious());
+        watch.wrong = 3;
+        assert!(watch.suspicious() && watch.passed() && !watch.suspicious());
+    }
+
+    #[test]
+    fn batch_fits_the_card() {
+        assert_eq!(batch_for(57e6), 1 << 20);
+        assert_eq!(batch_for(140e6), 1 << 21);
+        assert_eq!(batch_for(12e6), 1 << 18);
+        assert_eq!(batch_for(0.0), 1 << 16);
+        assert_eq!(batch_for(f64::INFINITY), 1 << 22);
     }
 
     #[test]

@@ -9,7 +9,7 @@ mod vnm;
 mod multi;
 mod pool;
 mod ranges;
-mod rig;
+mod rig; mod clocks;
 use anyhow::{bail, ensure, Context, Result};
 use futures_util::StreamExt;
 use gpu::Gpu;
@@ -352,10 +352,6 @@ struct ReaderGuard(tokio::task::JoinHandle<()>);
 impl Drop for ReaderGuard {
     fn drop(&mut self) { self.0.abort(); }
 }
-fn qtmc_batch(batch: usize) -> usize {
-    batch.min(1 << 23)
-}
-
 async fn session(
     g: &mut Gpu,
     worker: &str,
@@ -503,13 +499,13 @@ async fn session(
             }
         } else {
             let (base, size) = if let Some(shared) = &stats.shared {
-                let Some(span) = shared.claim(g.work, ranges.base, RANGE, qtmc_batch(g.batch), remaining)? else {
+                let Some(span) = shared.claim(g.work, ranges.base, RANGE, g.batch, remaining)? else {
                     ranges.offset = RANGE;
                     continue;
                 };
                 span
             } else {
-                (ranges.base + ranges.offset, multi::chunk(ranges.offset, RANGE, qtmc_batch(g.batch), remaining))
+                (ranges.base + ranges.offset, multi::chunk(ranges.offset, RANGE, g.batch, remaining))
             };
             let scan_start = Instant::now();
             let hits = g.scan_timed(base, size).context(gpu::Failure)?;
@@ -868,7 +864,7 @@ async fn main() -> Result<()> {
                 println!("NonceFoundry Miner\n\
                     noncefoundryminer (--coin COIN | -a ALGO) --address ADDRESS [--worker NAME] [-o HOST:PORT] [options]\n\n\
                     Algorithms\n  qtmc      QTMC on AMD / NVIDIA GPU (CUDA / OpenCL), qtmc/1, TLS by default\n  \
-                    imn       IMN Hallmark OpenCL, --coin IMN --help\n  eproof    EPROOF on AMD / NVIDIA GPU (OpenCL), HTTP pool protocol, no dev fee\n  \
+                    imn       IMN Hallmark OpenCL, --coin IMN --help\n  eproof    EPROOF on AMD / NVIDIA GPU (OpenCL), HTTP pool protocol\n  \
                     varv      VARV Yespower on CPU, Stratum V1\n  bi3       BI3 Yespower on CPU, Stratum V1\n  \
                     yespower  Custom Yespower 1.0 (external pools: 1% via VARV 2048/8 or BI3 2048/32, otherwise 0%): --param-n N --param-r R [--param-key KEY] -o HOST:PORT\n\n\
                     ATHO --coin ATHO --pool tls://noncefoundry.online:19511 --address ADDRESS --mode PPLNS|SOLO --device 0 [--until-block]\n\
@@ -878,7 +874,10 @@ async fn main() -> Result<()> {
                     Windows CPU  --huge-pages --cpu-affinity physical|performance|0xMASK\n\
                     Console  --interactive --log-file PATH --log-mb 5 --pool-stats\n  \
                     GPU  --intensity auto --temp-stop 85 --temp-resume 75 --failback 120\n  \
-                    Rig  --config FILE | --api-port PORT --watchdog SECONDS --intensity 100,80\n  \
+                    Rig  --config FILE | --api-port PORT --watchdog SECONDS --intensity 100,80 | --worker-per-gpu\n  \
+                    Clocks (Linux)  --nvidia-core MHZ --nvidia-mem MHZ --nvidia-core-offset MHZ --nvidia-mem-offset MHZ --nvidia-power W\n  \
+                            --amd-core MHZ --amd-mem MHZ --amd-voltage-offset MV --amd-power W\n  \
+                            --nvidia-default 1 --amd-default 1 (stock clocks first) | by GPU number: --cclk --mclk --coff --moff --pl 1750,*,2000\n  \
                     Check  --check-config [FILE] --diagnostics\n  \
                     Offline  --bench-all SECONDS [--no-tune]\n  \
                     All  --list-coins --test --bench SECONDS --print-time SECONDS --seconds LIMIT --preview\n\
@@ -1494,10 +1493,8 @@ mod tests {
     }
 
     #[test]
-    fn qtmc_short_batches_preserve_range_and_budget() {
-        for original in [1 << 20, 1 << 23, 1 << 25] {
-            let batch = qtmc_batch(original);
-            assert!(batch <= original && batch <= 1 << 23);
+    fn qtmc_batches_preserve_range_and_budget() {
+        for batch in [1 << 20, 1 << 23, 1 << 26] {
             let mut cursor = 0;
             while cursor < RANGE {
                 let size = multi::chunk(cursor, RANGE, batch, RANGE - cursor);
@@ -1592,7 +1589,7 @@ mod handshake_tests {
             let runtime = tokio::runtime::Handle::current();
             handles.push(tokio::task::spawn_blocking(move || {
                 runtime.block_on(run_engine(Engine::Gpu(Box::new(g)), None, stop,
-                    Some(shared), pool::QTMC, multi::worker("rig", i)?, i, vec![pool],
+                    Some(shared), pool::QTMC, multi::named("rig", i)?, i, vec![pool],
                     format!("qtmc1{}", "a".repeat(40)), 10, 5, 1, 1))
             }));
         }

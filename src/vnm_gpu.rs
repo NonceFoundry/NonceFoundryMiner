@@ -11,9 +11,13 @@ use opencl3::{
 };
 use std::ptr::null_mut;
 pub const N: usize = 65536;
+/// Most nonces per call, for OpenCL and for the CUDA library.
+pub const LARGEST: usize = 1 << 22;
+const LARGEST_CUDA: usize = 262144;
 type Scan = unsafe extern "C" fn(i32, *const u8, u32, u32, *mut u8, u32) -> i32;
 pub enum Device {
-    Cl(CommandQueue, Kernel, Buffer<u8>, Buffer<u8>),
+    /// The last number is how many nonces a work item takes
+    Cl(CommandQueue, Kernel, Buffer<u8>, Buffer<u8>, usize),
     Cu(Library, Scan, i32),
 }
 impl Device {
@@ -34,18 +38,28 @@ impl Device {
         let d = &devices[id];
         println!("VNM OpenCL | {}", crate::gpu::label(d)?);
         let ctx = Context::from_device(d)?;
-        let queue = CommandQueue::create_default(&ctx, 0)?;
-        let prog = Program::create_and_build_from_source(&ctx, include_str!("../cuda/vnm.cl"), "")
-            .map_err(anyhow::Error::msg)?;
-        let k = Kernel::create(&prog, "vnm_hash")?;
-        unsafe {
-            Ok(Self::Cl(
-                queue,
-                k,
-                Buffer::create(&ctx, CL_MEM_READ_ONLY, 112, null_mut())?,
-                Buffer::create(&ctx, CL_MEM_READ_WRITE, N * 32, null_mut())?,
-            ))
-        }
+        let build = |source: &str, nonces: usize| -> Result<Self> {
+            let prog = Program::create_and_build_from_source(&ctx, source, "").map_err(anyhow::Error::msg)?;
+            let k = Kernel::create(&prog, "vnm_hash")?;
+            let queue = CommandQueue::create_default(&ctx, 0)?;
+            unsafe {
+                Ok(Self::Cl(
+                    queue,
+                    k,
+                    Buffer::create(&ctx, CL_MEM_READ_ONLY, 112, null_mut())?,
+                    Buffer::create(&ctx, CL_MEM_READ_WRITE, N * 32, null_mut())?,
+                    nonces,
+                ))
+            }
+        };
+        let sliced = build(include_str!("vnm.cl"), 2).and_then(|mut gpu| gpu.verify().map(|_| gpu));
+        sliced.or_else(|e| {
+            eprintln!("VNM fast kernel unavailable, using lookup tables: {}", e.to_string().lines().next().unwrap_or(""));
+            build(include_str!("../cuda/vnm.cl"), 1)
+        })
+    }
+    pub fn largest(&self) -> usize {
+        if matches!(self, Self::Cu(..)) { LARGEST_CUDA } else { LARGEST }
     }
     pub fn find(&mut self, h: &[u8], start: u32, target: &[u8], batch: usize) -> Result<Vec<u32>> {
         ensure!(h.len() == 80 && target.len() == 32, "invalid job");
@@ -53,11 +67,8 @@ impl Device {
         input[..80].copy_from_slice(h);
         input[80..].copy_from_slice(target);
         input[80..].reverse();
-        let mut mask = [0u8; 262144 / 8];
-        let result = mask
-            .get_mut(..batch / 8)
-            .ok_or_else(|| anyhow::anyhow!("batch too large"))?;
-        self.scan(&input, start, result, batch)?;
+        let mut result = vec![0u8; batch / 8];
+        self.scan(&input, start, &mut result, batch)?;
         let mut hits = Vec::new();
         for (i, b) in result.chunks_exact(4).enumerate() {
             let mut word = u32::from_le_bytes(b.try_into().unwrap());
@@ -72,7 +83,7 @@ impl Device {
         ensure!(
             ((batch == N && h.len() == 80 && out.len() == N * 32)
                 || (h.len() == 112 && out.len() == batch / 8))
-                && matches!(batch, 65536 | 131072 | 262144)
+                && batch.is_power_of_two() && (N..=self.largest()).contains(&batch)
                 && start <= u32::MAX - (batch as u32 - 1),
             "invalid batch"
         );
@@ -90,7 +101,7 @@ impl Device {
                     );
                     ensure!(rc == 0, "CUDA error {rc}")
                 }
-                Self::Cl(q, k, input, output) => {
+                Self::Cl(q, k, input, output, nonces) => {
                     q.enqueue_write_buffer(input, CL_BLOCKING, 0, h, &[])?;
                     if filter == 1 {
                         q.enqueue_fill_buffer(output, &[0u8; 4], 0, out.len(), &[])?;
@@ -100,8 +111,8 @@ impl Device {
                         .set_arg(&start)
                         .set_arg(output)
                         .set_arg(&filter)
-                        .set_global_work_size(batch)
-                        .set_local_work_size(128)
+                        .set_global_work_size(batch / *nonces)
+                        .set_local_work_size(64)
                         .enqueue_nd_range(q)?;
                     q.enqueue_read_buffer(output, CL_BLOCKING, 0, out, &[])?;
                 }
@@ -147,7 +158,6 @@ impl Device {
                 );
             }
         }
-        println!("PASS VNM double Groestl-512 | 1036 CPU comparisons");
         Ok(())
     }
 }

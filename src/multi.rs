@@ -22,8 +22,22 @@ pub fn select(spec: &str, count: usize) -> Result<Vec<usize>> {
     Ok(ids)
 }
 
+/// Set by --worker-per-gpu. Otherwise every card logs in under the same name.
+pub static WORKER_PER_GPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn one_worker() -> bool {
+    !WORKER_PER_GPU.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn worker(base: &str, id: usize) -> Result<String> {
     ensure!(!base.is_empty() && base.is_ascii(), "Invalid worker");
+    if one_worker() {
+        return Ok(base[..base.len().min(32)].into());
+    }
+    named(base, id)
+}
+
+pub fn named(base: &str, id: usize) -> Result<String> {
     let suffix = format!("_{id}");
     Ok(format!(
         "{}{}",
@@ -114,7 +128,7 @@ mod tests {
         }
         assert!(select("all", 0).is_err());
         assert_eq!(
-            worker(&"x".repeat(32), 12).unwrap(),
+            named(&"x".repeat(32), 12).unwrap(),
             format!("{}_12", "x".repeat(29))
         );
     }

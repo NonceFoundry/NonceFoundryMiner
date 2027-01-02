@@ -34,6 +34,12 @@ Replace the address and pool in these examples. On Windows, use `.\noncefoundrym
 | `--temp-stop 85 --temp-resume 75` | Pause and resume each GPU at these temperatures in °C |
 | `--threads 4` | Use a fixed CPU thread count instead of automatic tuning |
 | `--retune` | Rebuild the CPU tuning profile |
+| `--worker-per-gpu` | Show every card as its own worker on the pool (HiveOS: `worker-per-gpu=1`) |
+| `--nvidia-core 1750` `--nvidia-core-offset 255` `--nvidia-mem-offset 2000` `--nvidia-power 200` | Clocks and power limit for NVIDIA cards only (Linux, root) |
+| `--amd-core 2000` `--amd-mem 930` `--amd-voltage-offset -50` `--amd-power 70` | The same for AMD RDNA cards only (Linux, root) |
+| `--nvidia-core 1750,*,1650` | A list sets the cards of one brand in PCI order, `*` skips a card |
+| `--cclk 1750,1650,2000` `--mclk` `--coff` `--moff` `--pl` | Core and memory clock, core and memory offset (NVIDIA) and power limit in watts by GPU number, starting at 0 |
+| `--nvidia-default 1` `--amd-default 1` | Restore stock clocks first, for example when HiveOS set one clock for every card |
 | `--watchdog 60` | Restart a failed or stalled worker up to three times |
 | `--api-port 4067` | Read local stats at http://127.0.0.1:4067/stats |
 | `--pool-stats` | Request worker and wallet stats from NonceFoundry once a minute |
@@ -58,7 +64,7 @@ Each section accepts its own `pool` and `backup_pool`. Run `--check-config confi
 
 ## HiveOS
 
-Choose **Custom** in the Flight Sheet and paste the HiveOS archive URL from the [release](https://github.com/NonceFoundry/NonceFoundryMiner/releases/tag/v2.3.2) into **Installation URL**.
+Choose **Custom** in the Flight Sheet and paste the HiveOS archive URL from the [release](https://github.com/NonceFoundry/NonceFoundryMiner/releases/tag/v2.4.0) into **Installation URL**.
 
 | Field | QTMC example |
 | --- | --- |
@@ -108,4 +114,4 @@ Use an OpenCL GPU with at least 6 GB of memory. The card builds the dataset at e
 
 Use port 19461 for PPLNS or 19462 for SOLO. Run **noncefoundryminer --coin IMN --list-devices** to find the GPU index.
 
-In HiveOS use **%WAL%.%WORKER_NAME%**, the pool host and port above, and **coin=imn devices=0**. For multiple GPUs use devices=0,2 or devices=all. You can also add dual=varv or dual=bi3 and a CPU wallet. IMN uses --power for the GPU duty cycle and --intensity 10 through 24 for the batch exponent. The default exponent is 18. IMN backups use TCP and must serve the same network. Timed runs stop on disconnect. Automatic failover is for continuous mining.
+In HiveOS use **%WAL%.%WORKER_NAME%**, the pool host and port above, and **coin=imn devices=0**. For multiple GPUs use devices=0,2 or devices=all. You can also add dual=varv or dual=bi3 and a CPU wallet. IMN uses --power for the GPU duty cycle and --intensity 10 through 24 for the batch exponent. Without it the batch size follows the speed of the card. IMN backups use TCP and must serve the same network. Timed runs stop on disconnect. Automatic failover is for continuous mining.

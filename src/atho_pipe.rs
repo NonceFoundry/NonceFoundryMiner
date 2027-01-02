@@ -171,6 +171,15 @@ pub(super) fn mine(
     let mut retry = [None; 2];
     let mut stop = false;
     let mut last_work = session;
+    let mut batch = Batch::default();
+    let mut clock = crate::pool::FeeClock::default();
+    let mut turn: Option<(Instant, Duration)> = None;
+    let recipient = |url: &str| -> Result<Option<&'static str>> {
+        Ok(super::endpoint(url)?
+            .fee_recipient(&crate::pool::ATHO, input.address.as_deref().unwrap_or("")))
+    };
+    let mut developer = recipient(args.pool.as_deref().unwrap())?;
+    println!("ATHO Dev fee {}", if developer.is_some() { "1%" } else { "0%" });
     loop {
         let mut wait = false;
         if rewatch.is_some_and(|at| Instant::now() >= at) {
@@ -196,6 +205,14 @@ pub(super) fn mine(
                     jobs[i] = None;
                     failed[i] = failed[i].saturating_add(1);
                     retry[i] = Some(Instant::now() + Duration::from_secs(args.retry_pause));
+                }
+                // The developer's shares stay out of the user's numbers
+                Event::Ack(i, a) if turn.is_some() => {
+                    candidate[i] = false;
+                    pending[i] = false;
+                    if a["rejected"] == "stale" || a["accepted"] == "block" {
+                        retired = sent_tip[i].clone();
+                    }
                 }
                 Event::Ack(i, a) => {
                     if let Some(ui) = panel.as_deref_mut() {
@@ -279,7 +296,7 @@ pub(super) fn mine(
             && failed.iter().all(|n| *n > args.retries)
             && switched.elapsed().as_secs() >= args.retry_pause;
         // Keep mining on the backup until the primary delivers a validated job.
-        if index != 0 && args.failback > 0 && !stop {
+        if index != 0 && args.failback > 0 && !stop && turn.is_none() {
             if probe.is_none() && last_probe.elapsed().as_secs() >= args.failback {
                 let (events, replies) = mpsc::channel();
                 probe = Some((start(0, input, events), replies));
@@ -295,7 +312,56 @@ pub(super) fn mine(
                 }
             }
         }
+        // After 99 parts for the user comes one for the developer
+        let fee_switch = match turn {
+            Some((since, done)) => {
+                done >= crate::pool::FeeClock::SLOT
+                    || since.elapsed().as_secs() >= 180
+                    || failed.iter().any(|n| *n > 0)
+                    || done.is_zero() && since.elapsed().as_secs() >= 20
+            }
+            None => clock.due(),
+        };
+        wait |= fee_switch;
+        if fee_switch && !stop && !pending.contains(&true) {
+            if turn.take().is_some() {
+                println!("ATHO returning to user");
+                clock.reset();
+                args.pool = Some(if index == 0 { input.pool.as_ref().unwrap() } else { &input.backup_pool[index - 1] }.clone());
+                args.address = input.address.clone();
+                args.worker = input.worker.clone();
+                args.mode = input.mode.clone();
+            } else {
+                println!("ATHO Dev fee 1% / NonceFoundry PPLNS");
+                turn = Some((Instant::now(), Duration::ZERO));
+                args.pool = Some(crate::pool::ATHO.default_pool.into());
+                args.address = developer.map(Into::into);
+                args.worker = Some("dev".into());
+                args.mode = "PPLNS".into();
+            }
+            switched = Instant::now();
+            failed = [0; 2];
+            candidate = [false; 2];
+            (tx, rx) = mpsc::channel();
+            lanes = [start(0, args, tx.clone()), start(1, args, tx.clone())];
+            _watch = start(2, args, tx.clone());
+            rewatch = None;
+            retry = [None; 2];
+            jobs = [None, None];
+            tip.clear();
+            retired.clear();
+            pushed = false;
+            last_work = Instant::now();
+            if let Some(ui) = panel.as_deref_mut() {
+                ui.stats.audit.add(hashes);
+                ui.stats.donation = turn.is_some();
+                ui.stats.audit.current_fee = turn.is_some();
+                ui.stats.endpoint = super::endpoint(args.pool.as_deref().unwrap())?.label();
+            }
+            continue;
+        }
         if !stop
+            && turn.is_none()
             && (switch || primary_ready || generation != reconnect())
             && !pending.contains(&true)
         {
@@ -315,6 +381,7 @@ pub(super) fn mine(
                 .clone(),
             );
             println!("ATHO switching to {}", args.pool.as_deref().unwrap());
+            developer = recipient(args.pool.as_deref().unwrap())?;
             generation = reconnect();
             switched = Instant::now();
             last_probe = switched;
@@ -331,6 +398,9 @@ pub(super) fn mine(
             last_work = Instant::now();
             if let Some(ui) = panel.as_deref_mut() {
                 let pool = super::endpoint(args.pool.as_deref().unwrap())?;
+                ui.stats.audit.add(hashes);
+                ui.stats.fee_recipient = developer;
+                ui.stats.audit.paying = developer.is_some();
                 ui.stats.endpoint = pool.label();
                 ui.stats.account.select(
                     pool.own() && std::env::var("NFM_POOL_STATS").as_deref() == Ok("1"),
@@ -419,18 +489,18 @@ pub(super) fn mine(
             let _ = lanes[active].send(Command::Refresh);
             continue;
         }
-        let size = if w.target[1] > 0 {
-            1 << 16
-        } else if w.target[2] > 0 {
-            1 << 20
-        } else {
-            1 << 23
-        };
+        let size = batch.size(&w.target);
         let base = w.base + w.next;
         last_work = Instant::now();
         let id = scan(&w.params, base, size)?;
         let busy = last_work.elapsed();
+        batch.adapt(size, busy);
         compute += busy;
+        match &mut turn {
+            Some((_, done)) => *done += busy,
+            None if developer.is_some() => clock.add(busy),
+            None => {}
+        }
         hashes += size as u64;
         w.next += size as u64;
         if id != u32::MAX {
@@ -443,7 +513,7 @@ pub(super) fn mine(
                 (id as usize) < size && &h[..] <= w.target.as_slice(),
                 "GPU share mismatch"
             );
-            if let Some(ui) = panel.as_deref_mut() {
+            if let Some(ui) = panel.as_deref_mut().filter(|_| turn.is_none()) {
                 ui.stats.audit.best = ui.stats.audit.best.max(crate::monitor::difficulty(&h));
             }
             submitted[active] = Instant::now();

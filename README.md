@@ -1,6 +1,6 @@
 # NonceFoundry Miner
 
-**v2.3.2** · [Windows x64][win] · [Linux x64][linux] · [HiveOS][hive] · [SHA256][sha]
+**v2.4.0** · [Windows x64][win] · [Linux x64][linux] · [HiveOS][hive] · [SHA256][sha]
 
 | Hardware | Coins |
 | --- | --- |
@@ -118,11 +118,11 @@ coin=qtmc devices=0,1 intensity=90 dual=varv cpu-wallet=YOUR_VARV_ADDRESS thread
 
 </details>
 
-**Developer fee** is 0% on [NonceFoundry](https://noncefoundry.online/). On other pools, only QTMC, VARV, BI3 and matching Yespower profiles carry a 1% fee. Pool fees are separate.
+**Developer fee** is 0% on [NonceFoundry](https://noncefoundry.online/). On other pools it is 1%: the miner works that share of the time on NonceFoundry PPLNS for the developer. The dashboard shows when it does, and your mining continues if the fee pool is unreachable. Custom Yespower carries the fee only when its parameters match VARV or BI3. Pool fees are separate.
 
 [Setup](https://github.com/NonceFoundry/NonceFoundryMiner/blob/main/docs/setup.md) · [Dual mining](https://github.com/NonceFoundry/NonceFoundryMiner/blob/main/docs/setup.md#dual-mining) · [HiveOS setup](https://github.com/NonceFoundry/NonceFoundryMiner/blob/main/docs/setup.md#hiveos) · [Changelog](CHANGELOG.md)
 
-[win]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.3.2/NonceFoundryMiner-2.3.2-Windows-x64.zip
-[linux]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.3.2/NonceFoundryMiner-2.3.2-Linux-x64.tar.gz
-[hive]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.3.2/noncefoundryminer-2.3.2.tar.gz
-[sha]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.3.2/SHA256SUMS-2.3.2.txt
+[win]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.4.0/NonceFoundryMiner-2.4.0-Windows-x64.zip
+[linux]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.4.0/NonceFoundryMiner-2.4.0-Linux-x64.tar.gz
+[hive]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.4.0/noncefoundryminer-2.4.0.tar.gz
+[sha]: https://github.com/NonceFoundry/NonceFoundryMiner/releases/download/v2.4.0/SHA256SUMS-2.4.0.txt

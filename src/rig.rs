@@ -129,6 +129,9 @@ impl Board {
         color: bool,
         interval: u64,
     ) -> Arc<Self> {
+        for (id, _, bus, nv) in &cards {
+            crate::clocks::apply(*id, *bus, *nv);
+        }
         let rows = cards
             .into_iter()
             .map(|(id, name, bus, nv)| Row {

@@ -27,6 +27,7 @@ CUSTOM_USER_CONFIG=coin=vnm
 CUSTOM_URL=stratum+ssl://example.org:19501
 source h-config.sh
 grep -qx all "$CUSTOM_CONFIG_FILENAME"
+if grep -q -- --batch "$CUSTOM_CONFIG_FILENAME"; then exit 1; fi
 CUSTOM_URL=""
 source h-config.sh
 grep -Fxq "stratum+tcp://noncefoundry.online:19501" "$CUSTOM_CONFIG_FILENAME"
